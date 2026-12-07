@@ -462,3 +462,56 @@ async def test_cmd_stream_instructions(capsys):
     assert "ffplay -rtsp_transport tcp" in captured
     assert "Web Browsers: Browsers do not support RTSP/RTSPS directly" in captured
 
+
+@pytest.mark.asyncio
+async def test_cmd_stream_prefers_same_unit_user_app_id():
+    """Verify stream command prefers the Mobile App device in the target camera's unit."""
+    from qubopy.cli import _cmd_stream
+    from qubopy.devices import QuboCamera
+    from qubopy.models import DeviceModelInfo, DeviceShadow
+
+    mock_client = AsyncMock()
+    mock_client.auth.device_id = "test-auth-device-id"
+
+    cam_info = DeviceModelInfo(
+        deviceUUID="cam-02",
+        unitUUID="u-02",
+        entityUUID="e-02",
+        deviceType="ptzeCamera",
+        name="Remote Cam",
+    )
+    cam = QuboCamera(cam_info, mock_client, DeviceShadow())
+    cam.start_stream = AsyncMock(return_value="rtsps://wowza.qubo.com/live/cam-02")
+
+    mob_unit1 = MagicMock()
+    mob_unit1.device_id = "mob-01"
+    mob_unit1.unit_id = "u-01"
+    mob_unit1.name = "Mobile App - unit1-phone-id"
+
+    mob_unit2 = MagicMock()
+    mob_unit2.device_id = "mob-02"
+    mob_unit2.unit_id = "u-02"
+    mob_unit2.name = "MobileApp_unit2-phone-id"
+
+    mock_client.get_all_devices = AsyncMock(return_value=[mob_unit1, mob_unit2, cam])
+
+    args = argparse.Namespace(device_id="cam-02", quality="high", user_app_id=None)
+
+    with patch("qubopy.cli._get_authenticated_client", AsyncMock(return_value=mock_client)):
+        code = await _cmd_stream(args)
+
+    assert code == 0
+    cam.start_stream.assert_called_once_with(quality="high", user_app_id="unit2-phone-id")
+
+
+def test_find_mobile_app_id_fallback_to_other_unit():
+    """Verify _find_mobile_app_id falls back to another unit when target unit has none."""
+    from qubopy.cli import _find_mobile_app_id
+
+    mob_unit1 = MagicMock()
+    mob_unit1.unit_id = "u-01"
+    mob_unit1.name = "Mobile App - unit1-phone-id"
+
+    assert _find_mobile_app_id([mob_unit1], unit_id="u-02") == "unit1-phone-id"
+
+

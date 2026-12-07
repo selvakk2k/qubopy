@@ -765,3 +765,21 @@ async def test_get_vms_doorbell_events(sample_client):
         await sample_client.get_vms_doorbell_events("u-1", "")
 
     await sample_client.close()
+
+
+@pytest.mark.asyncio
+async def test_request_surfaces_structured_api_error_detail(sample_client):
+    """Verify HTTP 400+ responses surface backend error code and message in QuboCommandError."""
+    err_payload = json.dumps({"code": "ERR_STM_003", "message": "Stream session rejected"})
+    mock_resp = MockClientResponse(400, err_payload)
+
+    with (
+        patch("aiohttp.ClientSession.request", return_value=mock_resp),
+        pytest.raises(
+            QuboCommandError,
+            match=r"HTTP 400: ERR_STM_003 - Stream session rejected",
+        ),
+    ):
+        await sample_client.get_live_stream_url("u-1", "cam-1")
+
+    await sample_client.close()

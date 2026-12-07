@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from qubopy.auth import QuboAuth
+from qubopy.auth import QuboAuth, _format_error_detail
 from qubopy.const import (
     DEFAULT_BASE_URL,
     DEFAULT_SP_ID,
@@ -135,8 +135,9 @@ class QuboClient:
                     )
                 elif response.status not in (200, 201, 204):
                     _LOGGER.debug("API error response (HTTP %s): %s", response.status, text[:200])
+                    detail = _format_error_detail(response.status, text)
                     raise QuboCommandError(
-                        f"Qubo API error (HTTP {response.status}) on {method} {url}"
+                        f"Qubo API error{detail} on {method} {url}"
                     )
                 elif not text or response.status == 204:
                     return {}

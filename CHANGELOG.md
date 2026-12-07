@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-07
+
+### Fixed
+- **Unit-Scoped Stream App ID**: Updated `qubopy stream` to prefer the paired `Mobile App - ...` / `MobileApp_...` device belonging to the target camera's unit (`unit_id`) before falling back to other units in multi-home accounts.
+- **Structured REST Error Details**: Updated `QuboClient.request()` to parse and surface backend JSON error codes and messages (such as `ERR_STM_003`) in `QuboCommandError` on HTTP 4xx/5xx responses.
+
 ## [0.3.2] - 2026-11-18
 
 ### Fixed

@@ -17,6 +17,7 @@ from typing import Any
 from qubopy.auth import QuboAuth
 from qubopy.client import QuboClient
 from qubopy.const import DEFAULT_DEVICE_ATTRIBUTE
+from qubopy.devices.base import QuboDevice
 from qubopy.devices.camera import QuboCamera
 from qubopy.devices.dashcam import QuboDashcam
 from qubopy.devices.lock import QuboLock
@@ -571,6 +572,25 @@ async def _cmd_unlock(args: argparse.Namespace) -> int:
         return 1
 
 
+def _find_mobile_app_id(devices: list[QuboDevice], unit_id: str | None = None) -> str | None:
+    """Return the paired mobile app device ID, preferring the target device's unit."""
+    fallback: str | None = None
+    for d in devices:
+        d_name = d.name or ""
+        app_id: str | None = None
+        if d_name.startswith("Mobile App - "):
+            app_id = d_name[len("Mobile App - "):]
+        elif d_name.startswith("MobileApp_"):
+            app_id = d_name[len("MobileApp_"):]
+        if not app_id:
+            continue
+        if unit_id and d.unit_id == unit_id:
+            return app_id
+        if fallback is None:
+            fallback = app_id
+    return fallback
+
+
 async def _cmd_stream(args: argparse.Namespace) -> int:
     try:
         client = await _get_authenticated_client(args)
@@ -598,14 +618,7 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
                 return 1
 
             if not user_app_id:
-                for d in devices:
-                    d_name = d.name or ""
-                    if d_name.startswith("Mobile App - "):
-                        user_app_id = d_name[len("Mobile App - "):]
-                        break
-                    if d_name.startswith("MobileApp_"):
-                        user_app_id = d_name[len("MobileApp_"):]
-                        break
+                user_app_id = _find_mobile_app_id(devices, unit_id=target.unit_id)
 
             print(f"Requesting live stream for {target.name} ({target.device_id}) ...")
             stream_url = await target.start_stream(quality=quality, user_app_id=user_app_id)
