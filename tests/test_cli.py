@@ -516,6 +516,33 @@ def test_find_mobile_app_id_fallback_to_other_unit():
     assert _find_mobile_app_id([mob_unit1], unit_id="u-02") == "unit1-phone-id"
 
 
+def _make_mock_proc(
+    stdout_items: list[object],
+    stderr_bytes: bytes = b"",
+    returncode: int = 0,
+) -> MagicMock:
+    """Create a mock subprocess with async stdout/stderr StreamReaders."""
+    proc = MagicMock()
+    proc.returncode = returncode
+    proc.wait = AsyncMock(return_value=returncode)
+    proc.terminate = MagicMock()
+    proc.kill = MagicMock()
+
+    async def _read_stdout(_n: int = 65536) -> bytes:
+        item = stdout_items.pop(0) if stdout_items else b""
+        if isinstance(item, BaseException):
+            raise item
+        return item  # type: ignore[return-value]
+
+    proc.stdout = MagicMock()
+    proc.stdout.read = AsyncMock(side_effect=_read_stdout)
+
+    stderr_chunks = [stderr_bytes, b""] if stderr_bytes else [b""]
+    proc.stderr = MagicMock()
+    proc.stderr.read = AsyncMock(side_effect=stderr_chunks)
+    return proc
+
+
 @pytest.mark.asyncio
 async def test_stream_pipe_loop_remints_and_stops_on_broken_pipe():
     """Verify _stream_pipe_loop re-mints on EOF and exits cleanly on broken stdout pipe."""
@@ -527,16 +554,12 @@ async def test_stream_pipe_loop_remints_and_stops_on_broken_pipe():
     target.start_stream = AsyncMock(side_effect=["rtsps://url-1", "rtsps://url-2"])
     target.stop_stream = AsyncMock(return_value=True)
 
-    proc1 = MagicMock()
-    proc1.returncode = 0
-    proc1.communicate = AsyncMock(return_value=(b"", b""))
-
-    proc2 = MagicMock()
-    proc2.returncode = 1
-    proc2.communicate = AsyncMock(return_value=(b"", b"av_interleaved_write_frame(): Broken pipe"))
+    proc1 = _make_mock_proc([b"ts-packet-1", b""], returncode=0)
+    proc2 = _make_mock_proc([b"ts-packet-2", b""], stderr_bytes=b"Broken pipe", returncode=1)
 
     with (
         patch("qubopy.cli.asyncio.create_subprocess_exec", AsyncMock(side_effect=[proc1, proc2])),
+        patch("qubopy.cli._write_stdout_bytes"),
         patch("qubopy.cli.asyncio.sleep", AsyncMock()),
     ):
         rc = await _stream_pipe_loop(
@@ -550,6 +573,78 @@ async def test_stream_pipe_loop_remints_and_stops_on_broken_pipe():
     assert rc == 0
     assert target.start_stream.await_count == 2
     assert target.stop_stream.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_stream_pipe_loop_restarts_on_media_stall():
+    """Verify _stream_pipe_loop kills stalled ffmpeg and re-mints on stall timeout."""
+    from qubopy.cli import _stream_pipe_loop
+
+    target = MagicMock()
+    target.name = "Remote Cam"
+    target.device_id = "cam-01"
+    target.start_stream = AsyncMock(side_effect=["rtsps://url-1", "rtsps://url-2"])
+    target.stop_stream = AsyncMock(return_value=True)
+
+    proc1 = _make_mock_proc([b"ts-1", asyncio.TimeoutError()], returncode=None)
+    proc2 = _make_mock_proc([b"ts-2"], returncode=0)
+
+    with (
+        patch("qubopy.cli.asyncio.create_subprocess_exec", AsyncMock(side_effect=[proc1, proc2])),
+        patch(
+            "qubopy.cli._write_stdout_bytes",
+            side_effect=[None, BrokenPipeError("consumer closed")],
+        ),
+        patch("qubopy.cli.asyncio.sleep", AsyncMock()),
+    ):
+        rc = await _stream_pipe_loop(
+            target=target,
+            quality="high",
+            user_app_id="mob-1",
+            ffmpeg_bin="ffmpeg",
+            output_format="mpegts",
+            stall_timeout=15.0,
+        )
+
+    assert rc == 0
+    assert target.start_stream.await_count == 2
+    assert target.stop_stream.await_count == 2
+    proc1.terminate.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_stream_pipe_loop_reports_non_pipe_oserror(capsys):
+    """Verify _stream_pipe_loop returns 1 and logs to stderr on non-disconnect OSError."""
+    import errno
+
+    from qubopy.cli import _stream_pipe_loop
+
+    target = MagicMock()
+    target.name = "Remote Cam"
+    target.device_id = "cam-01"
+    target.start_stream = AsyncMock(return_value="rtsps://url-1")
+    target.stop_stream = AsyncMock(return_value=True)
+
+    proc = _make_mock_proc([b"ts-1"], returncode=0)
+
+    with (
+        patch("qubopy.cli.asyncio.create_subprocess_exec", AsyncMock(return_value=proc)),
+        patch(
+            "qubopy.cli._write_stdout_bytes",
+            side_effect=OSError(errno.ENOSPC, "No space left on device"),
+        ),
+    ):
+        rc = await _stream_pipe_loop(
+            target=target,
+            quality="high",
+            user_app_id="mob-1",
+            ffmpeg_bin="ffmpeg",
+            output_format="mpegts",
+        )
+
+    assert rc == 1
+    assert "Error writing stream output" in capsys.readouterr().err
+    target.stop_stream.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -610,9 +705,7 @@ async def test_stream_pipe_loop_retries_timeout_and_sets_rtsp_timeout():
     target.start_stream = AsyncMock(side_effect=[asyncio.TimeoutError(), "rtsps://url-1"])
     target.stop_stream = AsyncMock(return_value=True)
 
-    proc = MagicMock()
-    proc.returncode = 1
-    proc.communicate = AsyncMock(return_value=(b"", b"Broken pipe"))
+    proc = _make_mock_proc([b""], stderr_bytes=b"Broken pipe", returncode=1)
 
     with (
         patch(

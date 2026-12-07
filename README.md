@@ -680,9 +680,9 @@ python -m qubopy list-devices
 python -m qubopy stream
 python -m qubopy stream --device-id <camera_uuid> --quality high --user-app-id <mobile_id>
 
-# Continuously stream MPEG-TS to stdout (auto-remints when Qubo's Wowza session closes)
+# Continuously stream MPEG-TS to stdout (auto-remints on Wowza EOF or media stall)
 python -m qubopy stream --pipe | ffplay -f mpegts -
-python -m qubopy stream --pipe --ffmpeg-bin /usr/bin/ffmpeg --format mpegts
+python -m qubopy stream --pipe --stall-timeout 15 --ffmpeg-bin /usr/bin/ffmpeg --format mpegts
 
 # Play the stream in VLC (TCP transport required) or ffplay
 vlc --rtsp-tcp "<rtsps_url>"

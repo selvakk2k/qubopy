@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.6] - 2026-12-07
+
+### Fixed
+- **Media-Stall Recovery (`--stall-timeout`)**: Updated `qubopy stream --pipe` to monitor `ffmpeg` stdout throughput via `asyncio.wait_for(..., timeout=stall_timeout)` (default `15s`, configurable via `--stall-timeout`). Immediately terminates and re-mints when the camera stops sending frames before Wowza closes the RTSP socket, cutting ~85–90s pre-EOF freezes down to ~15s.
+- **Non-Blocking Stdout & Shutdown Safety**: Moved stdout pipe writes off the event-loop thread via `asyncio.to_thread()`, separated consumer broken-pipe disconnects (`exit 0`, silencing shutdown flush errors) from other output `OSError`s (`exit 1`), and drained `ffmpeg` stderr asynchronously.
+
 ## [0.3.5] - 2026-12-07
 
 ### Fixed
