@@ -393,7 +393,7 @@ await camera.stop_stream()
 >   ```
 > - **Web Browsers**: Browsers and HTML5 video players do not natively support `rtsps://` streams. To view the stream in a browser or dashboard, use a translation proxy like [go2rtc](https://github.com/AlexxIT/go2rtc) or WebRTC.
 > - **Paired Mobile Device Authorization**: The cloud stream manager requires a registered mobile app device ID (`userAppID`) attached to the account. `camera.start_stream()` and `qubopy stream` automatically detect and supply the account's registered mobile device ID, which can also be overridden via `user_app_id`.
-> - **Single-Consumer Sessions**: Cloud Wowza URLs are single-consumer sessions. Opening the stream in another player terminates any active session using the same token. Invoke `await camera.stop_stream()` when playback ends to release server-side resources.
+> - **Single-Consumer Sessions & Session Duration**: Cloud Wowza URLs are single-consumer sessions and Qubo's cloud relay closes each individual RTSPS session after a few minutes (~2–5 minutes). Opening the stream in another player also terminates any active session using the same token. For continuous playback, use `qubopy stream --pipe` (which automatically re-mints fresh URLs on EOF and pipes MPEG-TS via `ffmpeg`), or invoke `await camera.stop_stream()` when playback ends to release server-side resources.
 > - **Video Doorbells (`HCD` series)**: Doorbells support cloud Wowza RTSPS identical to cameras, but operate on a duty cycle—the doorbell stops transmitting video when idle, which causes players to disconnect when there is no active event. For direct local media transport over P2P UDP, an alternative pathway is also available (see Method 2 below and `ha-qubo`'s go2rtc client), which negotiates initial session signaling via the cloud before streaming media directly over local UDP.
 
 ##### 2. Local Peer-to-Peer (P2P) UDP Streaming (`camera.initiate_p2p_call()`) (`⚠️ Experimental`)
@@ -442,9 +442,9 @@ if stream_info.is_supported:
 ```yaml
 # go2rtc.yaml
 streams:
-  # Option A: Cloud RTSPS Stream (single-consumer session)
+  # Option A: Continuous Cloud RTSPS Stream via qubopy --pipe (auto-remints on Wowza EOF)
   qubo_camera_cloud:
-    - "rtsps://wowza.platform.quboworld.com:443/live/<device_uuid>?token=<session_token>#backchannel=0"
+    - exec:python3 -m qubopy stream --pipe --device-id <device_uuid> --quality high
 
   # Option B: Local P2P via FFmpeg Pipe (UDP receiver daemon)
   qubo_camera_local:
@@ -676,9 +676,13 @@ python -m qubopy tokens --json
 python -m qubopy devices
 python -m qubopy list-devices
 
-# Mint live Wowza RTSPS stream URL for cameras & doorbells (auto-resolves paired mobile userAppID)
+# Mint live Wowza RTSPS stream URL for cameras & doorbells (auto-resolves unit-scoped userAppID)
 python -m qubopy stream
 python -m qubopy stream --device-id <camera_uuid> --quality high --user-app-id <mobile_id>
+
+# Continuously stream MPEG-TS to stdout (auto-remints when Qubo's Wowza session closes)
+python -m qubopy stream --pipe | ffplay -f mpegts -
+python -m qubopy stream --pipe --ffmpeg-bin /usr/bin/ffmpeg --format mpegts
 
 # Play the stream in VLC (TCP transport required) or ffplay
 vlc --rtsp-tcp "<rtsps_url>"

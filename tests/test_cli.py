@@ -1,6 +1,7 @@
 """Tests for qubopy CLI and security protections."""
 
 import argparse
+import asyncio
 import base64
 import json
 import logging
@@ -513,5 +514,127 @@ def test_find_mobile_app_id_fallback_to_other_unit():
     mob_unit1.name = "Mobile App - unit1-phone-id"
 
     assert _find_mobile_app_id([mob_unit1], unit_id="u-02") == "unit1-phone-id"
+
+
+@pytest.mark.asyncio
+async def test_stream_pipe_loop_remints_and_stops_on_broken_pipe():
+    """Verify _stream_pipe_loop re-mints on EOF and exits cleanly on broken stdout pipe."""
+    from qubopy.cli import _stream_pipe_loop
+
+    target = MagicMock()
+    target.name = "Remote Cam"
+    target.device_id = "cam-01"
+    target.start_stream = AsyncMock(side_effect=["rtsps://url-1", "rtsps://url-2"])
+    target.stop_stream = AsyncMock(return_value=True)
+
+    proc1 = MagicMock()
+    proc1.returncode = 0
+    proc1.communicate = AsyncMock(return_value=(b"", b""))
+
+    proc2 = MagicMock()
+    proc2.returncode = 1
+    proc2.communicate = AsyncMock(return_value=(b"", b"av_interleaved_write_frame(): Broken pipe"))
+
+    with (
+        patch("qubopy.cli.asyncio.create_subprocess_exec", AsyncMock(side_effect=[proc1, proc2])),
+        patch("qubopy.cli.asyncio.sleep", AsyncMock()),
+    ):
+        rc = await _stream_pipe_loop(
+            target=target,
+            quality="high",
+            user_app_id="mob-1",
+            ffmpeg_bin="ffmpeg",
+            output_format="mpegts",
+        )
+
+    assert rc == 0
+    assert target.start_stream.await_count == 2
+    assert target.stop_stream.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_stream_pipe_loop_missing_ffmpeg(capsys):
+    """Verify _stream_pipe_loop returns 1 with a clear error when ffmpeg is missing."""
+    from qubopy.cli import _stream_pipe_loop
+
+    target = MagicMock()
+    target.name = "Remote Cam"
+    target.device_id = "cam-01"
+    target.start_stream = AsyncMock(return_value="rtsps://url-1")
+    target.stop_stream = AsyncMock(return_value=True)
+
+    with patch("qubopy.cli.asyncio.create_subprocess_exec", side_effect=FileNotFoundError):
+        rc = await _stream_pipe_loop(
+            target=target,
+            quality="high",
+            user_app_id="mob-1",
+            ffmpeg_bin="nonexistent-ffmpeg",
+            output_format="mpegts",
+        )
+
+    assert rc == 1
+    assert "ffmpeg executable not found" in capsys.readouterr().err
+    target.stop_stream.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stream_pipe_loop_propagates_auth_error():
+    """Verify _stream_pipe_loop does not retry forever on QuboAuthError."""
+    from qubopy.cli import _stream_pipe_loop
+    from qubopy.exceptions import QuboAuthError
+
+    target = MagicMock()
+    target.name = "Remote Cam"
+    target.device_id = "cam-01"
+    target.start_stream = AsyncMock(side_effect=QuboAuthError("Token expired"))
+    target.stop_stream = AsyncMock(return_value=True)
+
+    with pytest.raises(QuboAuthError, match="Token expired"):
+        await _stream_pipe_loop(
+            target=target,
+            quality="high",
+            user_app_id="mob-1",
+            ffmpeg_bin="ffmpeg",
+            output_format="mpegts",
+        )
+
+
+@pytest.mark.asyncio
+async def test_stream_pipe_loop_retries_timeout_and_sets_rtsp_timeout():
+    """Verify _stream_pipe_loop retries asyncio.TimeoutError and passes -timeout to ffmpeg."""
+    from qubopy.cli import _stream_pipe_loop
+
+    target = MagicMock()
+    target.name = "Remote Cam"
+    target.device_id = "cam-01"
+    target.start_stream = AsyncMock(side_effect=[asyncio.TimeoutError(), "rtsps://url-1"])
+    target.stop_stream = AsyncMock(return_value=True)
+
+    proc = MagicMock()
+    proc.returncode = 1
+    proc.communicate = AsyncMock(return_value=(b"", b"Broken pipe"))
+
+    with (
+        patch(
+            "qubopy.cli.asyncio.create_subprocess_exec", AsyncMock(return_value=proc)
+        ) as mock_exec,
+        patch("qubopy.cli.asyncio.sleep", AsyncMock()) as mock_sleep,
+    ):
+        rc = await _stream_pipe_loop(
+            target=target,
+            quality="high",
+            user_app_id="mob-1",
+            ffmpeg_bin="ffmpeg",
+            output_format="mpegts",
+        )
+
+    assert rc == 0
+    assert target.start_stream.await_count == 2
+    mock_sleep.assert_awaited_once_with(2.0)
+    cmd_args = mock_exec.call_args[0]
+    assert "-timeout" in cmd_args
+    assert "15000000" in cmd_args
+
+
 
 

@@ -21,7 +21,7 @@ from qubopy.devices.base import QuboDevice
 from qubopy.devices.camera import QuboCamera
 from qubopy.devices.dashcam import QuboDashcam
 from qubopy.devices.lock import QuboLock
-from qubopy.exceptions import QuboError
+from qubopy.exceptions import QuboAuthError, QuboDeviceNotFoundError, QuboError
 from qubopy.models import TokenPayload
 
 TOKEN_FILE = Path.home() / ".qubopy_session.json"
@@ -591,6 +591,98 @@ def _find_mobile_app_id(devices: list[QuboDevice], unit_id: str | None = None) -
     return fallback
 
 
+async def _terminate_process(proc: asyncio.subprocess.Process | None) -> None:
+    """Terminate an ffmpeg subprocess cleanly if it is still running."""
+    if proc is None or proc.returncode is not None:
+        return
+    proc.terminate()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=3.0)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+
+
+async def _stream_pipe_loop(
+    target: QuboCamera,
+    quality: str,
+    user_app_id: str | None,
+    ffmpeg_bin: str,
+    output_format: str,
+) -> int:
+    """Continuously mint RTSPS URLs and pipe media to stdout via ffmpeg."""
+    backoff = 2.0
+    while True:
+        started_at = time.monotonic()
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            stream_url = await target.start_stream(quality=quality, user_app_id=user_app_id)
+            if not stream_url:
+                raise QuboError("Cloud returned an empty stream URL")
+            _LOGGER.info(
+                "Starting %s pipe for %s (%s)", output_format, target.name, target.device_id
+            )
+            proc = await asyncio.create_subprocess_exec(
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-rtsp_transport",
+                "tcp",
+                "-timeout",
+                "15000000",
+                "-i",
+                str(stream_url),
+                "-c",
+                "copy",
+                "-f",
+                output_format,
+                "pipe:1",
+                stdout=None,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr_bytes = await proc.communicate()
+            elapsed = time.monotonic() - started_at
+            if elapsed >= 10.0:
+                backoff = 2.0
+            stderr_msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+            if proc.returncode != 0 and stderr_msg:
+                _LOGGER.warning(
+                    "ffmpeg exited (%s) after %.1fs: %s", proc.returncode, elapsed, stderr_msg
+                )
+                if (
+                    "Broken pipe" in stderr_msg
+                    or "av_interleaved_write_frame(): Invalid argument" in stderr_msg
+                ):
+                    return 0
+            else:
+                _LOGGER.info("Stream ended after %.1fs; re-minting fresh URL...", elapsed)
+        except FileNotFoundError:
+            print(
+                f"Error: ffmpeg executable not found ({ffmpeg_bin!r}). "
+                "Install ffmpeg or pass --ffmpeg-bin.",
+                file=sys.stderr,
+            )
+            return 1
+        except (QuboAuthError, QuboDeviceNotFoundError):
+            raise
+        except (QuboError, asyncio.TimeoutError) as err:
+            _LOGGER.warning("Stream mint failed (%s); retrying in %.0fs...", err, backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 30.0)
+            continue
+        finally:
+            await _terminate_process(proc)
+            try:
+                await target.stop_stream(quality=quality, user_app_id=user_app_id)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug("Best-effort stop_stream failed: %s", err)
+
+        if (time.monotonic() - started_at) < 2.0:
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 30.0)
+
+
 async def _cmd_stream(args: argparse.Namespace) -> int:
     try:
         client = await _get_authenticated_client(args)
@@ -619,6 +711,22 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
 
             if not user_app_id:
                 user_app_id = _find_mobile_app_id(devices, unit_id=target.unit_id)
+
+            if getattr(args, "pipe", False):
+                ffmpeg_bin = getattr(args, "ffmpeg_bin", "ffmpeg") or "ffmpeg"
+                output_format = getattr(args, "format", "mpegts") or "mpegts"
+                print(
+                    f"Streaming {target.name} ({target.device_id}) as {output_format} "
+                    "to stdout (auto-reminting on Wowza EOF)...",
+                    file=sys.stderr,
+                )
+                return await _stream_pipe_loop(
+                    target=target,
+                    quality=quality,
+                    user_app_id=user_app_id,
+                    ffmpeg_bin=ffmpeg_bin,
+                    output_format=output_format,
+                )
 
             print(f"Requesting live stream for {target.name} ({target.device_id}) ...")
             stream_url = await target.start_stream(quality=quality, user_app_id=user_app_id)
@@ -783,6 +891,22 @@ def main() -> None:
         "--quality", default="high", choices=["high", "low"], help="Stream resolution/quality"
     )
     p_stream.add_argument("--user-app-id", help="Paired mobile app device ID override")
+    p_stream.add_argument(
+        "--pipe",
+        action="store_true",
+        help="Continuously stream media to stdout via ffmpeg, auto-reminting on Wowza EOF",
+    )
+    p_stream.add_argument(
+        "--ffmpeg-bin",
+        default="ffmpeg",
+        help="Path to ffmpeg executable for --pipe mode (default: ffmpeg)",
+    )
+    p_stream.add_argument(
+        "--format",
+        default="mpegts",
+        choices=["mpegts", "matroska", "h264", "hevc"],
+        help="Output container format for --pipe mode (default: mpegts)",
+    )
     p_stream.add_argument("--token", help="Override JWT access token")
     p_stream.add_argument("--user-uuid", help="Override User UUID")
 
@@ -843,6 +967,13 @@ def main() -> None:
             sys.exit(loop.run_until_complete(_cmd_stream(args)))
         elif args.command == "dashcam-wifi":
             sys.exit(loop.run_until_complete(_cmd_dashcam_wifi(args)))
+    except KeyboardInterrupt:
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        sys.exit(130)
     finally:
         loop.close()
 

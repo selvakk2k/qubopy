@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4] - 2026-12-07
+
+### Added
+- **Continuous Stream Pipe Mode (`qubopy stream --pipe`)**: Added `--pipe` (with `--ffmpeg-bin` and `--format`, defaulting to `mpegts`) to `qubopy stream`. Automatically re-mints fresh Wowza RTSPS URLs when Qubo Cloud closes a session after a few minutes, enforces a 15s RTSP socket I/O timeout (`-timeout 15000000`), retries transient mint errors/timeouts with bounded backoff, propagates terminal auth/device errors, and tears down cleanly on `Ctrl-C` or consumer pipe closure.
+
 ## [0.3.3] - 2026-12-07
 
 ### Fixed
