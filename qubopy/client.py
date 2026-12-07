@@ -661,6 +661,14 @@ class QuboClient:
             _LOGGER.debug("RTSP query not supported or failed for %s: %s", device_uuid, err)
             return RtspStreamInfo(device_uuid=device_uuid, is_supported=False)
 
+    def _resolve_stream_user_app_id(
+        self, device_uuid: str, user_app_id: str | None = None
+    ) -> str:
+        """Return an explicit userAppID or a per-camera ID to avoid Wowza mount collisions."""
+        if user_app_id:
+            return user_app_id
+        return f"{self.auth.device_id}_{device_uuid}"
+
     async def get_live_stream_url(
         self,
         unit_uuid: str,
@@ -673,7 +681,7 @@ class QuboClient:
 
         Returns a LiveStreamUrl (str subclass) carrying app_session_id and instance_id.
         """
-        app_id = user_app_id or self.auth.device_id
+        app_id = self._resolve_stream_user_app_id(device_uuid, user_app_id)
         path = PATH_START_STREAM.format(sp=self.sp_id, unit_uuid=unit_uuid, device_uuid=device_uuid)
         params = {
             "timestamp": "NOW",
@@ -703,7 +711,7 @@ class QuboClient:
         Note: Stream teardown is best-effort; the cloud automatically cleans up the session
         when the RTSP client socket closes.
         """
-        app_id = user_app_id or self.auth.device_id
+        app_id = self._resolve_stream_user_app_id(device_uuid, user_app_id)
         path = PATH_STOP_STREAM.format(sp=self.sp_id, unit_uuid=unit_uuid, device_uuid=device_uuid)
         params = {
             "appSessionId": app_session_id,
@@ -714,7 +722,14 @@ class QuboClient:
             await self.request("DELETE", path, params=params)
             return True
         except Exception as err:
-            _LOGGER.debug("Stream teardown failed (best-effort) for %s: %s", device_uuid, err)
+            if "ERR_STM_005" in str(err):
+                _LOGGER.debug(
+                    "Stream session already closed by server (ERR_STM_005, expected after EOF; "
+                    "safe to ignore) for %s",
+                    device_uuid,
+                )
+            else:
+                _LOGGER.debug("Stream teardown failed (best-effort) for %s: %s", device_uuid, err)
             return False
 
     async def initiate_p2p_call(

@@ -710,7 +710,10 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
                 return 1
 
             if not user_app_id:
-                user_app_id = _find_mobile_app_id(devices, unit_id=target.unit_id)
+                base_app_id = (
+                    _find_mobile_app_id(devices, unit_id=target.unit_id) or client.auth.device_id
+                )
+                user_app_id = f"{base_app_id}_{target.device_id}"
 
             if getattr(args, "pipe", False):
                 ffmpeg_bin = getattr(args, "ffmpeg_bin", "ffmpeg") or "ffmpeg"

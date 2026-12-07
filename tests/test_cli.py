@@ -455,7 +455,7 @@ async def test_cmd_stream_instructions(capsys):
         code = await _cmd_stream(args)
 
     assert code == 0
-    cam.start_stream.assert_called_once_with(quality="high", user_app_id="my-phone-id")
+    cam.start_stream.assert_called_once_with(quality="high", user_app_id="my-phone-id_cam-01")
     captured = capsys.readouterr().out
     assert "Live RTSPS Stream URL:" in captured
     assert "rtsps://wowza.qubo.com/live/cam-01" in captured
@@ -502,7 +502,7 @@ async def test_cmd_stream_prefers_same_unit_user_app_id():
         code = await _cmd_stream(args)
 
     assert code == 0
-    cam.start_stream.assert_called_once_with(quality="high", user_app_id="unit2-phone-id")
+    cam.start_stream.assert_called_once_with(quality="high", user_app_id="unit2-phone-id_cam-02")
 
 
 def test_find_mobile_app_id_fallback_to_other_unit():

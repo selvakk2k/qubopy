@@ -120,6 +120,7 @@ class QuboCamera(QuboDevice):
             user_app_id=user_app_id,
         )
         self._active_stream_session = getattr(url, "app_session_id", None)
+        self._active_stream_user_app_id = user_app_id
         return url
 
     async def stop_stream(
@@ -132,18 +133,23 @@ class QuboCamera(QuboDevice):
 
         If app_session_id is omitted, tears down the session minted by start_stream().
         """
-        session_id = app_session_id or getattr(self, "_active_stream_session", None)
+        active_session = getattr(self, "_active_stream_session", None)
+        session_id = app_session_id or active_session
         if not session_id:
             return False
+        resolved_user_app_id = user_app_id
+        if resolved_user_app_id is None and session_id == active_session:
+            resolved_user_app_id = getattr(self, "_active_stream_user_app_id", None)
         res = await self.client.stop_live_stream(
             unit_uuid=self.unit_id,
             device_uuid=self.device_id,
             app_session_id=session_id,
             quality=quality,
-            user_app_id=user_app_id,
+            user_app_id=resolved_user_app_id,
         )
-        if session_id == getattr(self, "_active_stream_session", None):
+        if session_id == active_session:
             self._active_stream_session = None
+            self._active_stream_user_app_id = None
         return res
 
     stop_live_stream = stop_stream

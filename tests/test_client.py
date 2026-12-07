@@ -783,3 +783,43 @@ async def test_request_surfaces_structured_api_error_detail(sample_client):
         await sample_client.get_live_stream_url("u-1", "cam-1")
 
     await sample_client.close()
+
+
+@pytest.mark.asyncio
+async def test_stop_live_stream_err_stm_005_debug_note(sample_client, caplog):
+    """Verify stop_live_stream logs an expected-after-EOF note on ERR_STM_005."""
+    err_payload = json.dumps({"code": "ERR_STM_005", "message": ["User App Stream doesn't exist"]})
+    mock_resp = MockClientResponse(400, err_payload)
+
+    with (
+        caplog.at_level("DEBUG", logger="qubopy.client"),
+        patch("aiohttp.ClientSession.request", return_value=mock_resp),
+    ):
+        res = await sample_client.stop_live_stream("u-1", "cam-1", app_session_id="sess-1")
+
+    assert res is False
+    assert "expected after EOF; safe to ignore" in caplog.text
+    await sample_client.close()
+
+
+@pytest.mark.asyncio
+async def test_live_stream_default_per_camera_user_app_id(sample_client):
+    """Verify get_live_stream_url and stop_live_stream scope default userAppID per camera."""
+    mock_start = MockClientResponse(
+        200,
+        json.dumps({"streamURL": "rtsps://wowza.quboworld.com/live/cam-1", "appSessionId": "s-1"}),
+    )
+    mock_stop = MockClientResponse(200, json.dumps({"status": "SUCCESS"}))
+    expected_app_id = f"{sample_client.auth.device_id}_cam-1"
+
+    with patch("aiohttp.ClientSession.request", return_value=mock_start) as mock_req:
+        await sample_client.get_live_stream_url(unit_uuid="u-1", device_uuid="cam-1")
+        assert mock_req.call_args[1]["json"] == {"userAppID": expected_app_id}
+
+    with patch("aiohttp.ClientSession.request", return_value=mock_stop) as mock_req:
+        await sample_client.stop_live_stream(
+            unit_uuid="u-1", device_uuid="cam-1", app_session_id="s-1"
+        )
+        assert mock_req.call_args[1]["params"]["userAppID"] == expected_app_id
+
+    await sample_client.close()
