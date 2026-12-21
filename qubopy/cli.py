@@ -662,8 +662,17 @@ async def _stream_pipe_loop(
     ffmpeg_bin: str,
     output_format: str,
     stall_timeout: float = 15.0,
+    force_hevc: bool = False,
 ) -> int:
-    """Continuously mint RTSPS URLs and pipe media to stdout via ffmpeg."""
+    """Continuously mint RTSPS URLs and pipe media to stdout via ffmpeg.
+
+    Some cameras send H.265 video while the cloud relay's SDP labels it H.264.
+    ``force_hevc`` relabels the video stream as HEVC before the stream copy and
+    copies frames that the H.264 parser fails to flag as keyframes, which it
+    would otherwise drop.
+    """
+    input_args = ["-c:v", "hevc"] if force_hevc else []
+    copy_args = ["-copyinkf"] if force_hevc else []
     backoff = 2.0
     read_timeout = stall_timeout if stall_timeout > 0 else None
     while True:
@@ -688,10 +697,12 @@ async def _stream_pipe_loop(
                 "tcp",
                 "-timeout",
                 "15000000",
+                *input_args,
                 "-i",
                 str(stream_url),
                 "-c",
                 "copy",
+                *copy_args,
                 "-f",
                 output_format,
                 "pipe:1",
@@ -833,6 +844,7 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
                     ffmpeg_bin=ffmpeg_bin,
                     output_format=output_format,
                     stall_timeout=stall_timeout,
+                    force_hevc=bool(getattr(args, "force_hevc", False)),
                 )
 
             print(f"Requesting live stream for {target.name} ({target.device_id}) ...")
@@ -1019,6 +1031,14 @@ def main() -> None:
         type=float,
         default=15.0,
         help="Seconds without media bytes before restarting a stalled --pipe stream (default: 15)",
+    )
+    p_stream.add_argument(
+        "--force-hevc",
+        action="store_true",
+        help=(
+            "Treat the video as H.265 in --pipe mode, for cameras whose relay labels "
+            "H.265 video as H.264 (symptom: no picture, h264 'no frame!' errors)"
+        ),
     )
     p_stream.add_argument("--token", help="Override JWT access token")
     p_stream.add_argument("--user-uuid", help="Override User UUID")

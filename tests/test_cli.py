@@ -576,6 +576,46 @@ async def test_stream_pipe_loop_remints_and_stops_on_broken_pipe():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("force_hevc", [False, True])
+async def test_stream_pipe_loop_force_hevc_args(force_hevc):
+    """Verify force_hevc relabels the input video as HEVC and copies initial non-keyframes."""
+    from qubopy.cli import _stream_pipe_loop
+
+    target = MagicMock()
+    target.name = "Remote Cam"
+    target.device_id = "cam-01"
+    target.start_stream = AsyncMock(return_value="rtsps://url-1")
+    target.stop_stream = AsyncMock(return_value=True)
+
+    proc = _make_mock_proc([b"ts-packet-1", b""], stderr_bytes=b"Broken pipe", returncode=1)
+    exec_mock = AsyncMock(return_value=proc)
+
+    with (
+        patch("qubopy.cli.asyncio.create_subprocess_exec", exec_mock),
+        patch("qubopy.cli._write_stdout_bytes"),
+        patch("qubopy.cli.asyncio.sleep", AsyncMock()),
+    ):
+        rc = await _stream_pipe_loop(
+            target=target,
+            quality="high",
+            user_app_id="mob-1",
+            ffmpeg_bin="ffmpeg",
+            output_format="mpegts",
+            force_hevc=force_hevc,
+        )
+
+    assert rc == 0
+    argv = list(exec_mock.await_args.args)
+    input_idx = argv.index("-i")
+    if force_hevc:
+        assert argv[input_idx - 2 : input_idx] == ["-c:v", "hevc"]
+        assert "-copyinkf" in argv[input_idx:]
+    else:
+        assert "hevc" not in argv
+        assert "-copyinkf" not in argv
+
+
+@pytest.mark.asyncio
 async def test_stream_pipe_loop_restarts_on_media_stall():
     """Verify _stream_pipe_loop kills stalled ffmpeg and re-mints on stall timeout."""
     from qubopy.cli import _stream_pipe_loop

@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **H.265 Cameras in Pipe Mode (`--force-hevc`)**: Added `--force-hevc` to `qubopy stream --pipe` for cameras (such as the HCP01 Cam360 3MP) whose Wowza SDP labels H.265 video as H.264. It relabels the input video as HEVC (`-c:v hevc`) and copies frames before the first recognised keyframe (`-copyinkf`), so the video is no longer dropped and audio is kept.
+
 ## [0.3.6] - 2026-12-07
 
 ### Fixed
