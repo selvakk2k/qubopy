@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import base64
 import datetime
+import errno
 import getpass
 import json
 import logging
@@ -603,18 +604,74 @@ async def _terminate_process(proc: asyncio.subprocess.Process | None) -> None:
         await proc.wait()
 
 
+def _write_stdout_bytes(chunk: bytes) -> None:
+    """Write raw media bytes to binary stdout and flush."""
+    stdout_buf = getattr(sys.stdout, "buffer", None)
+    if stdout_buf is None:
+        raise BrokenPipeError("stdout buffer unavailable")
+    stdout_buf.write(chunk)
+    stdout_buf.flush()
+
+
+def _is_broken_pipe_error(err: OSError) -> bool:
+    """Return True if an OSError represents a closed downstream pipe."""
+    return (
+        isinstance(err, BrokenPipeError)
+        or err.errno in (errno.EPIPE, errno.EINVAL)
+        or getattr(err, "winerror", None) == 232
+    )
+
+
+def _silence_stdout() -> None:
+    """Redirect stdout to devnull after a broken pipe to avoid shutdown flush errors."""
+    stdout_obj = sys.stdout
+    if stdout_obj is None or sys.__stdout__ is None or stdout_obj is not sys.__stdout__:
+        return
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull_fd, stdout_obj.fileno())
+        finally:
+            os.close(devnull_fd)
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
+async def _drain_stderr(stream: asyncio.StreamReader | None) -> str:
+    """Read stderr from a subprocess without deadlocking, retaining the tail."""
+    if stream is None:
+        return ""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        data = await stream.read(4096)
+        if not data:
+            break
+        chunks.append(data)
+        total += len(data)
+        while total > 8192 and len(chunks) > 1:
+            removed = chunks.pop(0)
+            total -= len(removed)
+    return b"".join(chunks).decode("utf-8", errors="replace").strip()
+
+
 async def _stream_pipe_loop(
     target: QuboCamera,
     quality: str,
     user_app_id: str | None,
     ffmpeg_bin: str,
     output_format: str,
+    stall_timeout: float = 15.0,
 ) -> int:
     """Continuously mint RTSPS URLs and pipe media to stdout via ffmpeg."""
     backoff = 2.0
+    read_timeout = stall_timeout if stall_timeout > 0 else None
     while True:
         started_at = time.monotonic()
+        last_data_at = started_at
+        total_bytes = 0
         proc: asyncio.subprocess.Process | None = None
+        stderr_task: asyncio.Task[str] | None = None
         try:
             stream_url = await target.start_stream(quality=quality, user_app_id=user_app_id)
             if not stream_url:
@@ -638,14 +695,47 @@ async def _stream_pipe_loop(
                 "-f",
                 output_format,
                 "pipe:1",
-                stdout=None,
+                stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
-            _, stderr_bytes = await proc.communicate()
+            stderr_task = asyncio.create_task(_drain_stderr(proc.stderr))
+            stdout_reader = proc.stdout
+            stalled = False
+            while stdout_reader is not None:
+                try:
+                    chunk = await asyncio.wait_for(stdout_reader.read(65536), timeout=read_timeout)
+                except asyncio.TimeoutError:
+                    stalled = True
+                    now = time.monotonic()
+                    _LOGGER.warning(
+                        "Media stall detected after %.1fs (no data for %.1fs; %d bytes received); "
+                        "restarting stream...",
+                        now - started_at,
+                        read_timeout,
+                        total_bytes,
+                    )
+                    break
+                if not chunk:
+                    break
+                last_data_at = time.monotonic()
+                total_bytes += len(chunk)
+                try:
+                    await asyncio.to_thread(_write_stdout_bytes, chunk)
+                except OSError as err:
+                    if _is_broken_pipe_error(err):
+                        _silence_stdout()
+                        return 0
+                    print(f"Error writing stream output: {err}", file=sys.stderr)
+                    return 1
+
             elapsed = time.monotonic() - started_at
             if elapsed >= 10.0:
                 backoff = 2.0
-            stderr_msg = (stderr_bytes or b"").decode("utf-8", errors="replace").strip()
+            if stalled:
+                continue
+
+            await proc.wait()
+            stderr_msg = await stderr_task if stderr_task is not None else ""
             if proc.returncode != 0 and stderr_msg:
                 _LOGGER.warning(
                     "ffmpeg exited (%s) after %.1fs: %s", proc.returncode, elapsed, stderr_msg
@@ -656,7 +746,13 @@ async def _stream_pipe_loop(
                 ):
                     return 0
             else:
-                _LOGGER.info("Stream ended after %.1fs; re-minting fresh URL...", elapsed)
+                _LOGGER.info(
+                    "Stream ended after %.1fs (%d bytes; last data %.1fs after start); "
+                    "re-minting fresh URL...",
+                    elapsed,
+                    total_bytes,
+                    last_data_at - started_at,
+                )
         except FileNotFoundError:
             print(
                 f"Error: ffmpeg executable not found ({ffmpeg_bin!r}). "
@@ -673,6 +769,12 @@ async def _stream_pipe_loop(
             continue
         finally:
             await _terminate_process(proc)
+            if stderr_task is not None and not stderr_task.done():
+                stderr_task.cancel()
+                try:
+                    await stderr_task
+                except asyncio.CancelledError:
+                    pass
             try:
                 await target.stop_stream(quality=quality, user_app_id=user_app_id)
             except Exception as err:  # noqa: BLE001
@@ -718,9 +820,10 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
             if getattr(args, "pipe", False):
                 ffmpeg_bin = getattr(args, "ffmpeg_bin", "ffmpeg") or "ffmpeg"
                 output_format = getattr(args, "format", "mpegts") or "mpegts"
+                stall_timeout = float(getattr(args, "stall_timeout", 15.0))
                 print(
                     f"Streaming {target.name} ({target.device_id}) as {output_format} "
-                    "to stdout (auto-reminting on Wowza EOF)...",
+                    "to stdout (auto-reminting on Wowza EOF/stall)...",
                     file=sys.stderr,
                 )
                 return await _stream_pipe_loop(
@@ -729,6 +832,7 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
                     user_app_id=user_app_id,
                     ffmpeg_bin=ffmpeg_bin,
                     output_format=output_format,
+                    stall_timeout=stall_timeout,
                 )
 
             print(f"Requesting live stream for {target.name} ({target.device_id}) ...")
@@ -909,6 +1013,12 @@ def main() -> None:
         default="mpegts",
         choices=["mpegts", "matroska", "h264", "hevc"],
         help="Output container format for --pipe mode (default: mpegts)",
+    )
+    p_stream.add_argument(
+        "--stall-timeout",
+        type=float,
+        default=15.0,
+        help="Seconds without media bytes before restarting a stalled --pipe stream (default: 15)",
     )
     p_stream.add_argument("--token", help="Override JWT access token")
     p_stream.add_argument("--user-uuid", help="Override User UUID")
