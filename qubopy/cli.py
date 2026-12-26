@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import base64
 import datetime
+import errno
 import getpass
 import json
 import logging
@@ -21,7 +22,12 @@ from qubopy.devices.base import QuboDevice
 from qubopy.devices.camera import QuboCamera
 from qubopy.devices.dashcam import QuboDashcam
 from qubopy.devices.lock import QuboLock
-from qubopy.exceptions import QuboAuthError, QuboDeviceNotFoundError, QuboError
+from qubopy.exceptions import (
+    QuboAuthError,
+    QuboDeviceNotFoundError,
+    QuboError,
+    QuboStreamError,
+)
 from qubopy.models import TokenPayload
 
 TOKEN_FILE = Path.home() / ".qubopy_session.json"
@@ -683,7 +689,76 @@ async def _stream_pipe_loop(
             backoff = min(backoff * 2, 30.0)
 
 
+def _write_stdout_bytes(chunk: bytes) -> None:
+    """Write raw media bytes to binary stdout and flush."""
+    stdout_buf = getattr(sys.stdout, "buffer", None)
+    if stdout_buf is None:
+        raise BrokenPipeError("stdout buffer unavailable")
+    stdout_buf.write(chunk)
+    stdout_buf.flush()
+
+
+def _is_broken_pipe_error(err: OSError) -> bool:
+    """Return True if an OSError represents a closed downstream pipe."""
+    return (
+        isinstance(err, BrokenPipeError)
+        or err.errno in (errno.EPIPE, errno.EINVAL)
+        or getattr(err, "winerror", None) == 232
+    )
+
+
+def _silence_stdout() -> None:
+    """Redirect stdout to devnull after a broken pipe to avoid shutdown flush errors."""
+    stdout_obj = sys.stdout
+    if stdout_obj is None or sys.__stdout__ is None or stdout_obj is not sys.__stdout__:
+        return
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull_fd, stdout_obj.fileno())
+        finally:
+            os.close(devnull_fd)
+    except (OSError, AttributeError, ValueError):
+        pass
+
+
+async def _app_stream_loop(target: QuboCamera, quality: str, mobile_uuid: str | None) -> int:
+    """Pipe the app stream to stdout as MPEG-TS, reconnecting when it ends."""
+    backoff = 2.0
+    while True:
+        started_at = time.monotonic()
+        try:
+            async with target.open_app_stream(quality=quality, mobile_uuid=mobile_uuid) as stream:
+                _LOGGER.info("App stream connected: %s", stream.stats)
+                async for chunk in stream:
+                    try:
+                        await asyncio.to_thread(_write_stdout_bytes, chunk)
+                    except OSError as err:
+                        if _is_broken_pipe_error(err):
+                            _silence_stdout()
+                            return 0
+                        print(f"Error writing stream output: {err}", file=sys.stderr)
+                        return 1
+                _LOGGER.info("App stream ended: %s", stream.stats)
+        except ImportError as err:
+            print(f"Error: {err}", file=sys.stderr)
+            return 1
+        except QuboStreamError as err:
+            print(f"{err} Retrying in {backoff:.0f}s...", file=sys.stderr)
+        if time.monotonic() - started_at >= 60.0:
+            backoff = 2.0
+        await asyncio.sleep(backoff)
+        backoff = min(backoff * 2, 30.0)
+
+
 async def _cmd_stream(args: argparse.Namespace) -> int:
+    if getattr(args, "route", "cloud") == "app":
+        if not getattr(args, "pipe", False):
+            print("Error: The app route has no URL to show. Add --pipe.", file=sys.stderr)
+            return 1
+        if getattr(args, "format", "mpegts") not in (None, "mpegts"):
+            print("Error: The app route supports only --format mpegts.", file=sys.stderr)
+            return 1
     try:
         client = await _get_authenticated_client(args)
     except QuboError as err:
@@ -693,9 +768,16 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
     device_id = getattr(args, "device_id", None)
     quality = getattr(args, "quality", "high") or "high"
     user_app_id = getattr(args, "user_app_id", None)
+    app_route = getattr(args, "route", "cloud") == "app"
     try:
         async with client:
             devices = await client.get_all_devices()
+            for _ in range(5 if app_route else 0):
+                if devices:
+                    break
+                # Discovery returns nothing when Qubo's servers fail at random.
+                await asyncio.sleep(1)
+                devices = await client.get_all_devices()
             target = next((d for d in devices if d.device_id == device_id), None)
             if not target:
                 cameras = [d for d in devices if isinstance(d, QuboCamera)]
@@ -708,6 +790,17 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
             if not isinstance(target, QuboCamera):
                 print(f"Error: Device {target.name} is not a camera.", file=sys.stderr)
                 return 1
+
+            if app_route:
+                print(
+                    f"Connecting to {target.name} ({target.device_id}) over the app route...",
+                    file=sys.stderr,
+                )
+                return await _app_stream_loop(
+                    target,
+                    quality,
+                    user_app_id or _find_mobile_app_id(devices, unit_id=target.unit_id),
+                )
 
             if not user_app_id:
                 base_app_id = (
@@ -895,9 +988,18 @@ def main() -> None:
     )
     p_stream.add_argument("--user-app-id", help="Paired mobile app device ID override")
     p_stream.add_argument(
+        "--route",
+        default="cloud",
+        choices=["cloud", "app"],
+        help=(
+            "Video route: 'cloud' for RTSPS, or 'app' to connect as the Qubo app does "
+            "(needs --pipe and qubopy[app-stream]; default: cloud)"
+        ),
+    )
+    p_stream.add_argument(
         "--pipe",
         action="store_true",
-        help="Continuously stream media to stdout via ffmpeg, auto-reminting on Wowza EOF",
+        help="Continuously stream media to stdout, reconnecting when a session ends",
     )
     p_stream.add_argument(
         "--ffmpeg-bin",

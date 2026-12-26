@@ -2,6 +2,7 @@
 
 from importlib.metadata import PackageNotFoundError, version
 
+from qubopy.app_stream import QuboAppStream
 from qubopy.auth import QuboAuth
 from qubopy.client import QuboClient
 from qubopy.devices import (
@@ -21,6 +22,7 @@ from qubopy.exceptions import (
     QuboDeviceNotFoundError,
     QuboError,
     QuboKeyExtractionError,
+    QuboStreamError,
 )
 from qubopy.models import (
     BleLockCredentials,
@@ -47,6 +49,7 @@ __all__ = [
     "Entity",
     "LiveStreamUrl",
     "QuboAirPurifier",
+    "QuboAppStream",
     "QuboAuth",
     "QuboAuthError",
     "QuboCamera",
@@ -63,6 +66,7 @@ __all__ = [
     "QuboMqttListener",
     "QuboPlug",
     "QuboSensor",
+    "QuboStreamError",
     "RtspStreamInfo",
     "TokenPayload",
     "Unit",

@@ -33,7 +33,14 @@ dependencies = [
 mqtt = [
     "paho-mqtt>=2.0.0",
 ]
+app-stream = [
+    "av>=17.1.0",
+    "cryptography>=42.0.0",
+    "paho-mqtt>=2.0.0",
+]
 dev = [
+    "av>=17.1.0",
+    "cryptography>=42.0.0",
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "ruff>=0.1.0",

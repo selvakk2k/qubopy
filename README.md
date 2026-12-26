@@ -304,9 +304,9 @@ async def operate_light(light: QuboLight):
 
 ### 5. Cameras & Doorbells (HCP / HCD Series) (`✅ Hardware Verified`)
 
-Qubo security cameras (`HCP` / `HCO` series) and video doorbells (`HCD` series) provide motorized PTZ controls, privacy shutters, deterrent sirens, AI detection telemetry, and three distinct streaming mechanisms:
+Qubo security cameras (`HCP` / `HCO` series) and video doorbells (`HCD` series) provide motorized PTZ controls, privacy shutters, deterrent sirens, AI detection telemetry, and these streaming mechanisms:
 1. **Cloud Wowza RTSPS**: Remote, single-consumer streaming via Qubo cloud (`camera.start_stream()`).
-2. **Local Peer-to-Peer (P2P) UDP Streaming**: Low-latency local network streaming secured with AES-128-GCM encryption (`camera.initiate_p2p_call()`).
+2. **App Stream (P2P / Relay)**: The Qubo app's own encrypted route, with sound, on the local network or through Qubo's relay (`camera.open_app_stream()`).
 3. **Firmware RTSP Capability Query**: Diagnostic check for camera RTSP support (`camera.get_rtsp_info()`).
 
 #### A. Controls & Diagnostics
@@ -396,17 +396,35 @@ await camera.stop_stream()
 > - **Single-Consumer Sessions & Session Duration**: Cloud Wowza URLs are single-consumer sessions and Qubo's cloud relay closes each individual RTSPS session after a few minutes (~2–5 minutes). Opening the stream in another player also terminates any active session using the same token. For continuous playback, use `qubopy stream --pipe` (which automatically re-mints fresh URLs on EOF and pipes MPEG-TS via `ffmpeg`), or invoke `await camera.stop_stream()` when playback ends to release server-side resources.
 > - **Video Doorbells (`HCD` series)**: Doorbells support cloud Wowza RTSPS identical to cameras, but operate on a duty cycle—the doorbell stops transmitting video when idle, which causes players to disconnect when there is no active event. For direct local media transport over P2P UDP, an alternative pathway is also available (see Method 2 below and `ha-qubo`'s go2rtc client), which negotiates initial session signaling via the cloud before streaming media directly over local UDP.
 
-##### 2. Local Peer-to-Peer (P2P) UDP Streaming (`camera.initiate_p2p_call()`) (`⚠️ Experimental`)
+##### 2. App Stream over P2P or Relay (`camera.open_app_stream()`)
 
-> [!WARNING]
-> **Experimental / Hardware Unverified**: While the P2P signaling offer structure is reverse-engineered from application binaries, packet-level payload decryption framing and streaming continuity have not been verified on physical hardware.
+The Qubo mobile app does not use the cloud RTSPS stream. It opens a P2P session, and the camera sends encrypted media straight to the viewer or, from another network, through Qubo's relay. `open_app_stream()` connects the same way, so it keeps working while RTSPS sessions are refused with `ERR_STM_003`.
 
-Qubo cameras do not expose an unauthenticated LAN RTSP port. Instead, the camera uses a direct UDP streaming protocol negotiated via the Qubo cloud signaling gateway:
+```bash
+pip install -e '.[app-stream]'  # adds PyAV, cryptography and paho-mqtt
+qubopy stream --route app --pipe | ffplay -f mpegts -
+```
 
-* **Signaling**: The client generates a 16-byte `aesKey` and 16-byte `aesIV`, then posts a local UDP candidate (`<local_ip>:<local_port>`) to `/stream-manager/api/v2/sp/{sp}/unit/{unit_uuid}/device/{device_uuid}/p2pCall`.
-* **Transport**: The camera sends raw RTP packets over UDP directly to the client's listening IP and port.
-* **Payload Types**: Video uses Dynamic PT `96` (H.264 elementary stream); two-way audio uses PT `97`.
-* **ICE/STUN Handshake**: An initial ICE/STUN Binding Request (magic cookie `0x2112A442`) with username `0x70` ("check B") triggers media transmission from the camera.
+```python
+async with camera.open_app_stream(quality="high") as stream:
+    async for chunk in stream:  # MPEG-TS bytes: original video plus AAC sound
+        output.write(chunk)
+    print(stream.stats)  # path, codec and packet counts
+```
+
+Iteration ends when the camera stops sending; open a new stream to continue. `qubopy stream --route app --pipe` reconnects by itself. Failures raise `QuboStreamError`, whose `reason` is a fixed label such as `no_connection` or `viewer_limit`.
+
+* **Session**: `POST /stream-manager/api/v3/sp/{sp}/unit/{unit_uuid}/device/{device_uuid}/p2p` returns a session ID, AES-128 key, IV and relay address. `PUT` on the same path releases it.
+* **Call**: `p2pCall` passes the viewer's local and relay addresses to the camera, which answers over MQTT with `p2pCallStarted`. `endP2pCall` hangs up.
+* **Connection checks**: STUN-like messages with Qubo's own magic cookie `0x244A2112`, signed with HMAC-SHA1 under the session key.
+* **Media**: RTP encrypted with AES-128-GCM. Payload type `96` is video (H.265 on HCP01) and `97` is 16 kHz mono AAC.
+
+> [!NOTE]
+> - **Verification**: The route is verified on an HCP01 through the relay, in the [HA-Qubo-HCP01](https://github.com/AryanKedare/HA-Qubo-HCP01) Home Assistant integration, which uses the same implementation. Direct connections on the camera's own network, and other models, are untested.
+> - **Session limit**: Opening about three sessions within 30 seconds returns `ERR_STM_019`. Closed sessions still count for about half a minute.
+> - **Talkback** is not supported.
+
+`camera.initiate_p2p_call()` (`⚠️ Experimental`) remains available for custom receivers. It only sends the call offer; receiving, decrypting and closing the session are up to the caller:
 
 ```python
 # Negotiate local P2P session directly to your media receiver (e.g. Home Assistant or go2rtc server)
@@ -446,7 +464,11 @@ streams:
   qubo_camera_cloud:
     - exec:python3 -m qubopy stream --pipe --device-id <device_uuid> --quality high
 
-  # Option B: Local P2P via FFmpeg Pipe (UDP receiver daemon)
+  # Option B: App stream (needs qubopy[app-stream]; reconnects by itself)
+  qubo_camera_app:
+    - exec:python3 -m qubopy stream --route app --pipe --device-id <device_uuid> --quality high
+
+  # Option C: Local P2P via FFmpeg Pipe (UDP receiver daemon)
   qubo_camera_local:
     - "exec:ffmpeg -protocol_whitelist file,crypto,udp,rtp -i pipe:0 -c copy -f rtsp {output}"
 ```
@@ -683,6 +705,10 @@ python -m qubopy stream --device-id <camera_uuid> --quality high --user-app-id <
 # Continuously stream MPEG-TS to stdout (auto-remints when Qubo's Wowza session closes)
 python -m qubopy stream --pipe | ffplay -f mpegts -
 python -m qubopy stream --pipe --ffmpeg-bin /usr/bin/ffmpeg --format mpegts
+
+# Stream over the Qubo app's own route, with sound (needs qubopy[app-stream])
+python -m qubopy stream --route app --pipe | ffplay -f mpegts -
+python -m qubopy stream --route app --pipe | vlc -
 
 # Play the stream in VLC (TCP transport required) or ffplay
 vlc --rtsp-tcp "<rtsps_url>"

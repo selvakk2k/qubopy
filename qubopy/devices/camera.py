@@ -2,6 +2,7 @@
 
 from typing import Any
 
+from qubopy.app_stream import QuboAppStream
 from qubopy.devices.base import QuboDevice, _as_bool, _first_not_none
 from qubopy.exceptions import QuboCommandError
 from qubopy.models import LiveStreamUrl, RtspStreamInfo
@@ -153,6 +154,25 @@ class QuboCamera(QuboDevice):
         return res
 
     stop_live_stream = stop_stream
+
+    def open_app_stream(
+        self, quality: str = "high", mobile_uuid: str | None = None
+    ) -> QuboAppStream:
+        """Return a live MPEG-TS stream over the route the Qubo app uses.
+
+        Unlike start_stream(), this does not use a cloud RTSPS session, so it
+        works while those fail with ERR_STM_003. Requires ``qubopy[app-stream]``.
+        Use the result with ``async with``, which opens and closes the session.
+        """
+        if not self.client:
+            raise QuboCommandError("Device client not initialized")
+        return QuboAppStream(
+            self.client,
+            unit_uuid=self.unit_id,
+            device_uuid=self.device_id,
+            quality=quality,
+            mobile_uuid=mobile_uuid,
+        )
 
     async def get_rtsp_info(self) -> RtspStreamInfo:
         """Query camera RTSP streaming support and endpoint details."""
