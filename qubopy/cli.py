@@ -22,7 +22,12 @@ from qubopy.devices.base import QuboDevice
 from qubopy.devices.camera import QuboCamera
 from qubopy.devices.dashcam import QuboDashcam
 from qubopy.devices.lock import QuboLock
-from qubopy.exceptions import QuboAuthError, QuboDeviceNotFoundError, QuboError
+from qubopy.exceptions import (
+    QuboAuthError,
+    QuboDeviceNotFoundError,
+    QuboError,
+    QuboStreamError,
+)
 from qubopy.models import TokenPayload
 
 TOKEN_FILE = Path.home() / ".qubopy_session.json"
@@ -662,8 +667,17 @@ async def _stream_pipe_loop(
     ffmpeg_bin: str,
     output_format: str,
     stall_timeout: float = 15.0,
+    force_hevc: bool = False,
 ) -> int:
-    """Continuously mint RTSPS URLs and pipe media to stdout via ffmpeg."""
+    """Continuously mint RTSPS URLs and pipe media to stdout via ffmpeg.
+
+    Some cameras send H.265 video while the cloud relay's SDP labels it H.264.
+    ``force_hevc`` relabels the video stream as HEVC before the stream copy and
+    copies frames that the H.264 parser fails to flag as keyframes, which it
+    would otherwise drop.
+    """
+    input_args = ["-c:v", "hevc"] if force_hevc else []
+    copy_args = ["-copyinkf"] if force_hevc else []
     backoff = 2.0
     read_timeout = stall_timeout if stall_timeout > 0 else None
     while True:
@@ -688,10 +702,12 @@ async def _stream_pipe_loop(
                 "tcp",
                 "-timeout",
                 "15000000",
+                *input_args,
                 "-i",
                 str(stream_url),
                 "-c",
                 "copy",
+                *copy_args,
                 "-f",
                 output_format,
                 "pipe:1",
@@ -785,7 +801,43 @@ async def _stream_pipe_loop(
             backoff = min(backoff * 2, 30.0)
 
 
+async def _app_stream_loop(target: QuboCamera, quality: str, mobile_uuid: str | None) -> int:
+    """Pipe the app stream to stdout as MPEG-TS, reconnecting when it ends."""
+    backoff = 2.0
+    while True:
+        started_at = time.monotonic()
+        try:
+            async with target.open_app_stream(quality=quality, mobile_uuid=mobile_uuid) as stream:
+                _LOGGER.info("App stream connected: %s", stream.stats)
+                async for chunk in stream:
+                    try:
+                        await asyncio.to_thread(_write_stdout_bytes, chunk)
+                    except OSError as err:
+                        if _is_broken_pipe_error(err):
+                            _silence_stdout()
+                            return 0
+                        print(f"Error writing stream output: {err}", file=sys.stderr)
+                        return 1
+                _LOGGER.info("App stream ended: %s", stream.stats)
+        except ImportError as err:
+            print(f"Error: {err}", file=sys.stderr)
+            return 1
+        except QuboStreamError as err:
+            print(f"{err} Retrying in {backoff:.0f}s...", file=sys.stderr)
+        if time.monotonic() - started_at >= 60.0:
+            backoff = 2.0
+        await asyncio.sleep(backoff)
+        backoff = min(backoff * 2, 30.0)
+
+
 async def _cmd_stream(args: argparse.Namespace) -> int:
+    if getattr(args, "route", "cloud") == "app":
+        if not getattr(args, "pipe", False):
+            print("Error: The app route has no URL to show. Add --pipe.", file=sys.stderr)
+            return 1
+        if getattr(args, "format", "mpegts") not in (None, "mpegts"):
+            print("Error: The app route supports only --format mpegts.", file=sys.stderr)
+            return 1
     try:
         client = await _get_authenticated_client(args)
     except QuboError as err:
@@ -795,9 +847,16 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
     device_id = getattr(args, "device_id", None)
     quality = getattr(args, "quality", "high") or "high"
     user_app_id = getattr(args, "user_app_id", None)
+    app_route = getattr(args, "route", "cloud") == "app"
     try:
         async with client:
             devices = await client.get_all_devices()
+            for _ in range(5 if app_route else 0):
+                if devices:
+                    break
+                # Discovery returns nothing when Qubo's servers fail at random.
+                await asyncio.sleep(1)
+                devices = await client.get_all_devices()
             target = next((d for d in devices if d.device_id == device_id), None)
             if not target:
                 cameras = [d for d in devices if isinstance(d, QuboCamera)]
@@ -810,6 +869,17 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
             if not isinstance(target, QuboCamera):
                 print(f"Error: Device {target.name} is not a camera.", file=sys.stderr)
                 return 1
+
+            if app_route:
+                print(
+                    f"Connecting to {target.name} ({target.device_id}) over the app route...",
+                    file=sys.stderr,
+                )
+                return await _app_stream_loop(
+                    target,
+                    quality,
+                    user_app_id or _find_mobile_app_id(devices, unit_id=target.unit_id),
+                )
 
             if not user_app_id:
                 base_app_id = (
@@ -833,6 +903,7 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
                     ffmpeg_bin=ffmpeg_bin,
                     output_format=output_format,
                     stall_timeout=stall_timeout,
+                    force_hevc=bool(getattr(args, "force_hevc", False)),
                 )
 
             print(f"Requesting live stream for {target.name} ({target.device_id}) ...")
@@ -999,9 +1070,18 @@ def main() -> None:
     )
     p_stream.add_argument("--user-app-id", help="Paired mobile app device ID override")
     p_stream.add_argument(
+        "--route",
+        default="cloud",
+        choices=["cloud", "app"],
+        help=(
+            "Video route: 'cloud' for RTSPS, or 'app' to connect as the Qubo app does "
+            "(needs --pipe and qubopy[app-stream]; default: cloud)"
+        ),
+    )
+    p_stream.add_argument(
         "--pipe",
         action="store_true",
-        help="Continuously stream media to stdout via ffmpeg, auto-reminting on Wowza EOF",
+        help="Continuously stream media to stdout, reconnecting when a session ends",
     )
     p_stream.add_argument(
         "--ffmpeg-bin",
@@ -1019,6 +1099,14 @@ def main() -> None:
         type=float,
         default=15.0,
         help="Seconds without media bytes before restarting a stalled --pipe stream (default: 15)",
+    )
+    p_stream.add_argument(
+        "--force-hevc",
+        action="store_true",
+        help=(
+            "Treat the video as H.265 in --pipe mode, for cameras whose relay labels "
+            "H.265 video as H.264 (symptom: no picture, h264 'no frame!' errors)"
+        ),
     )
     p_stream.add_argument("--token", help="Override JWT access token")
     p_stream.add_argument("--user-uuid", help="Override User UUID")

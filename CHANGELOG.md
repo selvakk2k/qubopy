@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **App Stream Route (`camera.open_app_stream()`)**: Added `QuboAppStream`, which plays live video and sound over the P2P/relay route used by the Qubo mobile app and yields MPEG-TS without re-encoding. It does not depend on cloud RTSPS sessions, so it works while those fail with `ERR_STM_003`. Requires the new `app-stream` extra (`av`, `cryptography`, `paho-mqtt`).
+- **CLI `--route app`**: Added `qubopy stream --route app --pipe` to write the app stream to stdout, reconnecting when a session ends.
+- **`QuboStreamError`**: Raised when the app stream cannot be opened, with a fixed `reason` label.
+- **H.265 Cameras in Pipe Mode (`--force-hevc`)**: Added `--force-hevc` to `qubopy stream --pipe` for cameras (such as the HCP01 Cam360 3MP) whose Wowza SDP labels H.265 video as H.264. It relabels the input video as HEVC (`-c:v hevc`) and copies frames before the first recognised keyframe (`-copyinkf`), so the video is no longer dropped and audio is kept.
+
+### Changed
+- **P2P Protocol Documentation**: Corrected the README's P2P details for HCP01 (H.265 video, magic cookie `0x244A2112`, relay path).
+
 ## [0.3.6] - 2026-12-07
 
 ### Fixed

@@ -21,5 +21,27 @@ class QuboCommandError(QuboError):
     """Raised when a command or shadow attribute update is rejected."""
 
 
+class QuboStreamError(QuboError):
+    """Raised when the app stream cannot be opened; ``reason`` is a fixed label."""
+
+    _MESSAGES = {
+        "call_cancelled": "The camera ended the call.",
+        "invalid_session": "Qubo returned an unusable streaming session.",
+        "messages_unavailable": "Could not connect to Qubo's message broker.",
+        "network_unavailable": "This computer has no usable network connection.",
+        "no_connection": "The camera did not answer.",
+        "no_video": "The camera answered but sent no playable video.",
+        "request_timeout": "Qubo's servers did not answer in time.",
+        "viewer_limit": (
+            "Qubo's session limit was reached (ERR_STM_019). "
+            "Closed sessions still count for about 30 seconds."
+        ),
+    }
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(self._MESSAGES.get(reason, reason))
+        self.reason = reason
+
+
 class QuboKeyExtractionError(QuboError):
     """Raised when BLE cryptographic keys cannot be extracted or are missing."""
