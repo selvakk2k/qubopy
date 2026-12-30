@@ -5,12 +5,13 @@ import json
 import time
 from unittest.mock import AsyncMock, patch
 
+import aiohttp
 import pytest
 
 from qubopy.auth import QuboAuth
 from qubopy.client import QuboClient
 from qubopy.devices import QuboLock, QuboPlug
-from qubopy.exceptions import QuboAuthError, QuboCommandError
+from qubopy.exceptions import QuboAuthError, QuboCommandError, QuboConnectionError
 from qubopy.models import LiveStreamUrl
 from tests.conftest import MockClientResponse
 
@@ -440,6 +441,92 @@ async def test_client_get_devices_for_unit_reraises_auth_error(sample_client):
         pytest.raises(QuboAuthError),
     ):
         await sample_client.get_devices_for_unit("unit-123")
+
+    await sample_client.close()
+
+
+@pytest.mark.asyncio
+async def test_client_get_units_reraises_api_error(sample_client):
+    """Verify that get_units surfaces transient API errors instead of returning []."""
+    mock_resp = MockClientResponse(
+        404,
+        json.dumps({"code": "ERR_UNKNOWN_001", "message": "Unable to process your request"}),
+    )
+    with (
+        patch("aiohttp.ClientSession.request", return_value=mock_resp),
+        pytest.raises(
+            QuboCommandError,
+            match=r"HTTP 404: ERR_UNKNOWN_001 - Unable to process your request",
+        ),
+    ):
+        await sample_client.get_units()
+
+    await sample_client.close()
+
+
+@pytest.mark.asyncio
+async def test_client_get_units_reraises_connection_error(sample_client):
+    """Verify that get_units surfaces network errors instead of returning []."""
+    with (
+        patch(
+            "aiohttp.ClientSession.request",
+            side_effect=aiohttp.ClientConnectionError("network down"),
+        ),
+        pytest.raises(QuboConnectionError, match="network down"),
+    ):
+        await sample_client.get_units()
+
+    await sample_client.close()
+
+
+@pytest.mark.asyncio
+async def test_client_get_devices_for_unit_reraises_api_error(sample_client):
+    """Verify that get_devices_for_unit surfaces transient API errors instead of returning []."""
+    mock_resp = MockClientResponse(
+        503, json.dumps({"message": "Service temporarily unavailable"})
+    )
+    with (
+        patch("aiohttp.ClientSession.request", return_value=mock_resp),
+        pytest.raises(
+            QuboCommandError,
+            match=r"HTTP 503: Service temporarily unavailable",
+        ),
+    ):
+        await sample_client.get_devices_for_unit("unit-123")
+
+    await sample_client.close()
+
+
+@pytest.mark.asyncio
+async def test_client_get_devices_for_unit_reraises_connection_error(sample_client):
+    """Verify that get_devices_for_unit surfaces network errors instead of returning []."""
+    with (
+        patch(
+            "aiohttp.ClientSession.request",
+            side_effect=aiohttp.ClientConnectionError("reset by peer"),
+        ),
+        pytest.raises(QuboConnectionError, match="reset by peer"),
+    ):
+        await sample_client.get_devices_for_unit("unit-123")
+
+    await sample_client.close()
+
+
+@pytest.mark.asyncio
+async def test_get_all_devices_propagates_get_units_error(sample_client):
+    """Verify get_all_devices propagates errors raised by get_units."""
+    mock_resp = MockClientResponse(
+        404,
+        json.dumps({"code": "ERR_UNKNOWN_001", "message": "Unable to process your request"}),
+    )
+    with (
+        patch("aiohttp.ClientSession.request", return_value=mock_resp),
+        pytest.raises(
+            QuboCommandError,
+            match=r"HTTP 404: ERR_UNKNOWN_001 - Unable to process your request",
+        ),
+    ):
+        await sample_client.get_all_devices()
 
     await sample_client.close()
 

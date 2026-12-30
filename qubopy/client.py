@@ -588,13 +588,7 @@ class QuboClient:
     async def get_units(self) -> list[dict[str, Any]]:
         """Fetch all physical units (homes/sites) associated with the account."""
         path = PATH_UNITS.format(sp=self.sp_id)
-        try:
-            resp = await self.request("GET", path)
-        except QuboAuthError:
-            raise
-        except Exception as err:
-            _LOGGER.warning("Could not fetch units: %s", err)
-            return []
+        resp = await self.request("GET", path)
 
         if isinstance(resp, list):
             return resp
@@ -608,13 +602,7 @@ class QuboClient:
     async def get_devices_for_unit(self, unit_uuid: str) -> list[dict[str, Any]]:
         """Fetch all devices registered under a specific home unit."""
         path = PATH_UNIT_DEVICES.format(sp=self.sp_id, unit_uuid=unit_uuid)
-        try:
-            resp = await self.request("GET", path)
-        except QuboAuthError:
-            raise
-        except Exception as err:
-            _LOGGER.warning("Could not fetch devices for unit %s: %s", unit_uuid, err)
-            return []
+        resp = await self.request("GET", path)
 
         if isinstance(resp, list):
             return resp
