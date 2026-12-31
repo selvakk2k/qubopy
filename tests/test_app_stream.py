@@ -657,7 +657,14 @@ async def test_cli_app_route_does_not_retry_auth_error(capsys):
 
 
 @pytest.mark.parametrize(
-    "options, hint", [({"pipe": False}, "--pipe"), ({"pipe": True, "format": "h264"}, "mpegts")]
+    "options, hint",
+    [
+        ({"pipe": False}, "--pipe"),
+        ({"pipe": True, "format": "h264"}, "mpegts"),
+        ({"pipe": True, "local_addr": "49700"}, "HOST:PORT"),
+        ({"pipe": True, "local_addr": "0.0.0.0:70000"}, "0-65535"),
+        ({"route": "cloud", "pipe": True, "local_addr": "0.0.0.0:49700"}, "--route app"),
+    ],
 )
 async def test_cli_app_route_explains_unsupported_options(options, hint, capsys):
     """Verify unsupported option combinations fail before connecting."""
@@ -665,3 +672,15 @@ async def test_cli_app_route_explains_unsupported_options(options, hint, capsys)
     code, _ = await run_cli(camera, [], **options)
     assert code == 1 and hint in capsys.readouterr().err
     camera.open_app_stream.assert_not_called()
+
+
+async def test_cli_app_route_forwards_local_addr():
+    """Verify --local-addr is parsed and passed to open_app_stream."""
+    camera = cli_camera([FakeStream(b"a")])
+    code, written = await run_cli(
+        camera, [BrokenPipeError()], pipe=True, local_addr="10.10.40.16:49700"
+    )
+    assert code == 0 and written == [b"a"]
+    camera.open_app_stream.assert_called_with(
+        quality="low", mobile_uuid="phone-id", local_addr=("10.10.40.16", 49700)
+    )
