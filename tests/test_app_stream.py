@@ -14,7 +14,7 @@ import av
 import pytest
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from qubopy import QuboAuthError, QuboCommandError, QuboStreamError, app_stream
+from qubopy import QuboAuthError, QuboCommandError, QuboConnectionError, QuboStreamError, app_stream
 from qubopy.app_stream import (
     Decryptor,
     Depacketizer,
@@ -560,6 +560,47 @@ async def test_cli_app_route_looks_again_for_a_missing_camera():
     listings = [[], [], [camera]]
     code, written = await run_cli(camera, [BrokenPipeError()], listings, pipe=True)
     assert code == 0 and written == [b"a"]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [QuboCommandError("HTTP 503: Unavailable"), QuboConnectionError("timed out")],
+)
+async def test_cli_app_route_retries_transient_discovery_errors(error):
+    """Verify transient discovery failures are retried before giving up."""
+    camera = cli_camera([FakeStream(b"a")])
+    listings = [error, [], [camera]]
+    code, written = await run_cli(camera, [BrokenPipeError()], listings, pipe=True)
+    assert code == 0 and written == [b"a"]
+
+
+async def test_cli_app_route_returns_error_when_discovery_retries_exhausted(capsys):
+    """Verify the last discovery error is surfaced once retries run out."""
+    camera = cli_camera([])
+    listings = [QuboCommandError("HTTP 503: Unavailable")] * 5 + [
+        QuboConnectionError("final timeout")
+    ]
+    code, _ = await run_cli(camera, [], listings, pipe=True)
+    assert code == 1 and "final timeout" in capsys.readouterr().err
+
+
+async def test_cli_app_route_does_not_retry_auth_error(capsys):
+    """Verify authentication errors fail immediately without retrying discovery."""
+    from qubopy.cli import _cmd_stream
+
+    client = AsyncMock()
+    client.get_all_devices = AsyncMock(side_effect=QuboAuthError("token rejected"))
+    with (
+        patch("qubopy.cli._get_authenticated_client", AsyncMock(return_value=client)),
+        patch("qubopy.cli.asyncio.sleep", AsyncMock()) as sleep,
+    ):
+        args = argparse.Namespace(
+            device_id=None, quality="low", user_app_id=None, route="app", pipe=True
+        )
+        code = await _cmd_stream(args)
+    assert code == 1 and "token rejected" in capsys.readouterr().err
+    assert client.get_all_devices.await_count == 1
+    sleep.assert_not_awaited()
 
 
 @pytest.mark.parametrize(

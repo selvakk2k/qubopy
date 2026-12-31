@@ -1,5 +1,6 @@
 """Qubo asynchronous client for REST API communication and discovery."""
 
+import asyncio
 import json
 import logging
 import os
@@ -147,8 +148,9 @@ class QuboClient:
                     except json.JSONDecodeError:
                         cleaned = text.strip()
                         return {"status": cleaned, "response": cleaned}
-        except aiohttp.ClientError as err:
-            raise QuboConnectionError(f"HTTP connection failed: {err}") from err
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            detail = str(err) or type(err).__name__
+            raise QuboConnectionError(f"HTTP connection failed: {detail}") from err
         except json.JSONDecodeError as err:
             raise QuboCommandError(f"Failed to parse server response as JSON: {err}") from err
 
@@ -586,15 +588,15 @@ class QuboClient:
         return resp if isinstance(resp, dict) else {"raw": resp}
 
     async def get_units(self) -> list[dict[str, Any]]:
-        """Fetch all physical units (homes/sites) associated with the account."""
+        """Fetch all physical units (homes/sites) associated with the account.
+
+        Raises:
+            QuboAuthError: On authentication/authorization failure (HTTP 401/403).
+            QuboCommandError: On non-2xx API responses (e.g., transient HTTP 404/5xx).
+            QuboConnectionError: On network failure or request timeout.
+        """
         path = PATH_UNITS.format(sp=self.sp_id)
-        try:
-            resp = await self.request("GET", path)
-        except QuboAuthError:
-            raise
-        except Exception as err:
-            _LOGGER.warning("Could not fetch units: %s", err)
-            return []
+        resp = await self.request("GET", path)
 
         if isinstance(resp, list):
             return resp
@@ -606,15 +608,15 @@ class QuboClient:
         return []
 
     async def get_devices_for_unit(self, unit_uuid: str) -> list[dict[str, Any]]:
-        """Fetch all devices registered under a specific home unit."""
+        """Fetch all devices registered under a specific home unit.
+
+        Raises:
+            QuboAuthError: On authentication/authorization failure (HTTP 401/403).
+            QuboCommandError: On non-2xx API responses (e.g., transient HTTP 404/5xx).
+            QuboConnectionError: On network failure or request timeout.
+        """
         path = PATH_UNIT_DEVICES.format(sp=self.sp_id, unit_uuid=unit_uuid)
-        try:
-            resp = await self.request("GET", path)
-        except QuboAuthError:
-            raise
-        except Exception as err:
-            _LOGGER.warning("Could not fetch devices for unit %s: %s", unit_uuid, err)
-            return []
+        resp = await self.request("GET", path)
 
         if isinstance(resp, list):
             return resp
@@ -900,9 +902,20 @@ class QuboClient:
         seen_uuids: set[str] = set()
 
         units = await self.get_units()
+        unit_errors: list[QuboCommandError | QuboConnectionError] = []
         for unit in units:
             unit_uuid = extract_unit_uuid(unit) or ""
-            raw_devs = await self.get_devices_for_unit(unit_uuid) if unit_uuid else []
+            if unit_uuid:
+                try:
+                    raw_devs = await self.get_devices_for_unit(unit_uuid)
+                except (QuboCommandError, QuboConnectionError) as err:
+                    _LOGGER.warning(
+                        "Could not fetch devices for unit %s: %s", unit_uuid, err
+                    )
+                    unit_errors.append(err)
+                    continue
+            else:
+                raw_devs = []
 
             # 1. Identify any active gateway devices in this unit
             unit_gateways: list[str] = []
@@ -976,6 +989,9 @@ class QuboClient:
                     extra_data=extra,
                 )
                 devices.append(create_device(dev_info, self, shadow_obj))
+
+        if not devices and unit_errors:
+            raise unit_errors[-1]
 
         return devices
 
