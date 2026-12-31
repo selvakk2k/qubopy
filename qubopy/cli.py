@@ -24,6 +24,8 @@ from qubopy.devices.dashcam import QuboDashcam
 from qubopy.devices.lock import QuboLock
 from qubopy.exceptions import (
     QuboAuthError,
+    QuboCommandError,
+    QuboConnectionError,
     QuboDeviceNotFoundError,
     QuboError,
     QuboStreamError,
@@ -850,12 +852,18 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
     app_route = getattr(args, "route", "cloud") == "app"
     try:
         async with client:
-            devices = await client.get_all_devices()
+            devices: list[QuboDevice] = []
             for _ in range(5 if app_route else 0):
+                try:
+                    devices = await client.get_all_devices()
+                except (QuboCommandError, QuboConnectionError):
+                    await asyncio.sleep(1)
+                    continue
                 if devices:
                     break
-                # Discovery returns nothing when Qubo's servers fail at random.
+                # Retry when Qubo's servers fail or return nothing at random.
                 await asyncio.sleep(1)
+            else:
                 devices = await client.get_all_devices()
             target = next((d for d in devices if d.device_id == device_id), None)
             if not target:
