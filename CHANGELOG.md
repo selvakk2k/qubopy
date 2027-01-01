@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2027-01-01
+
+### Added
+- **Pinned Local UDP Bind Address (`local_addr` / `--local-addr`)**: Added an optional `local_addr: tuple[str, int]` parameter (default `("0.0.0.0", 0)`) to `QuboAppStream` and `QuboCamera.open_app_stream()`, and a matching `--local-addr HOST:PORT` flag to `qubopy stream --route app --pipe`. Allows direct LAN P2P behind explicit Docker/firewall UDP port mappings. Normalizes empty hosts to `"0.0.0.0"`, binds IPv4 (`socket.AF_INET`), and advertises the bound socket's numeric IP in `offerData`. Contributed by [@ChaitanyaPramod](https://github.com/ChaitanyaPramod) (#9).
+- **`local_address_unavailable` Stream Error**: Added a dedicated `QuboStreamError` reason for pinned UDP bind failures (`OSError` on `create_datagram_endpoint`), advising users to free the port or choose another `--local-addr`. The CLI exits immediately with code `1` instead of retrying.
+
+### Fixed
+- **Discovery Error Propagation & Retry**: Propagated API and connection errors from client discovery calls instead of swallowing them, wrapped `asyncio.TimeoutError`, isolated per-unit discovery failures so one failing unit does not block others, and retried app-route discovery on transient command and connection errors in the CLI. Contributed by [@ChaitanyaPramod](https://github.com/ChaitanyaPramod) (#8).
+
 ## [0.4.0] - 2026-12-27
 
 ### Added
