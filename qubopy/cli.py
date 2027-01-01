@@ -9,9 +9,12 @@ import getpass
 import json
 import logging
 import os
+import signal
 import sys
 import tempfile
 import time
+from collections.abc import Coroutine
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -1014,6 +1017,39 @@ async def _cmd_dashcam_wifi(args: argparse.Namespace) -> int:
         return 1
 
 
+def _run_with_signal_cleanup(coro: Coroutine[Any, Any, int]) -> int:
+    """Run an async CLI command, cancelling cleanly on SIGTERM or SIGINT."""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    task = loop.create_task(coro)
+    terminated = False
+
+    def _on_sigterm() -> None:
+        nonlocal terminated
+        if not terminated:
+            terminated = True
+            task.cancel()
+
+    with suppress(NotImplementedError, AttributeError):
+        loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+
+    try:
+        return loop.run_until_complete(task)
+    except asyncio.CancelledError:
+        return 128 + signal.SIGTERM if terminated else 130
+    except KeyboardInterrupt:
+        pending = asyncio.all_tasks(loop)
+        for pending_task in pending:
+            pending_task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        return 130
+    finally:
+        with suppress(NotImplementedError, AttributeError):
+            loop.remove_signal_handler(signal.SIGTERM)
+        loop.close()
+
+
 def main() -> None:
     """CLI entry point for qubopy."""
     parser = argparse.ArgumentParser(
@@ -1198,34 +1234,18 @@ def main() -> None:
     if args.command in ("tokens", "session", "dump-tokens"):
         sys.exit(_cmd_tokens(args))
 
-    loop = asyncio.new_event_loop()
-    asyncio.set_event_loop(loop)
-    try:
-        if args.command == "login":
-            sys.exit(loop.run_until_complete(_cmd_login(args)))
-        elif args.command == "login-phone":
-            sys.exit(loop.run_until_complete(_cmd_login_phone(args)))
-        elif args.command == "verify-otp":
-            sys.exit(loop.run_until_complete(_cmd_verify_otp(args)))
-        elif args.command in ("list-devices", "devices"):
-            sys.exit(loop.run_until_complete(_cmd_list_devices(args)))
-        elif args.command == "export-ble-keys":
-            sys.exit(loop.run_until_complete(_cmd_export_ble_keys(args)))
-        elif args.command == "unlock":
-            sys.exit(loop.run_until_complete(_cmd_unlock(args)))
-        elif args.command == "stream":
-            sys.exit(loop.run_until_complete(_cmd_stream(args)))
-        elif args.command == "dashcam-wifi":
-            sys.exit(loop.run_until_complete(_cmd_dashcam_wifi(args)))
-    except KeyboardInterrupt:
-        pending = asyncio.all_tasks(loop)
-        for task in pending:
-            task.cancel()
-        if pending:
-            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
-        sys.exit(130)
-    finally:
-        loop.close()
+    handlers = {
+        "login": _cmd_login,
+        "login-phone": _cmd_login_phone,
+        "verify-otp": _cmd_verify_otp,
+        "list-devices": _cmd_list_devices,
+        "devices": _cmd_list_devices,
+        "export-ble-keys": _cmd_export_ble_keys,
+        "unlock": _cmd_unlock,
+        "stream": _cmd_stream,
+        "dashcam-wifi": _cmd_dashcam_wifi,
+    }
+    sys.exit(_run_with_signal_cleanup(handlers[args.command](args)))
 
 
 if __name__ == "__main__":

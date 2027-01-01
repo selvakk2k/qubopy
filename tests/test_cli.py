@@ -769,5 +769,37 @@ async def test_stream_pipe_loop_retries_timeout_and_sets_rtsp_timeout():
     assert "15000000" in cmd_args
 
 
+def test_run_with_signal_cleanup_runs_finally_on_sigterm():
+    """Verify SIGTERM cancels the active command cleanly and lets async teardown finish."""
+    import signal
+    import subprocess
+    import sys
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM unavailable on this platform")
+
+    script = (
+        "import asyncio, os, signal\n"
+        "from qubopy.cli import _run_with_signal_cleanup\n"
+        "cleaned = False\n"
+        "async def run():\n"
+        "    global cleaned\n"
+        "    try:\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "        await asyncio.sleep(5)\n"
+        "    finally:\n"
+        "        os.kill(os.getpid(), signal.SIGTERM)\n"
+        "        await asyncio.sleep(0.05)\n"
+        "        cleaned = True\n"
+        "    return 0\n"
+        "rc = _run_with_signal_cleanup(run())\n"
+        "print(f'rc={rc} cleaned={cleaned}')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, check=True
+    )
+    assert proc.stdout.strip() == f"rc={128 + signal.SIGTERM} cleaned=True"
+
+
 
 
