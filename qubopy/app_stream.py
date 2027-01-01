@@ -839,12 +839,20 @@ class QuboAppStream:
             if self._closed:
                 raise asyncio.CancelledError
             relay: Address = (str(found[0][4][0]), int(found[0][4][1]))
-            bind_host = self._local_addr[0] or "0.0.0.0"
-            transport, _ = await loop.create_datagram_endpoint(
-                lambda: link,
-                local_addr=(bind_host, self._local_addr[1]),
-                family=socket.AF_INET,
-            )
+            bind_addr = (self._local_addr[0] or "0.0.0.0", self._local_addr[1])
+            try:
+                transport, _ = await loop.create_datagram_endpoint(
+                    lambda: link,
+                    local_addr=bind_addr,
+                    family=socket.AF_INET,
+                )
+            except OSError:
+                reason = (
+                    "local_address_unavailable"
+                    if bind_addr != ("0.0.0.0", 0)
+                    else "network_unavailable"
+                )
+                raise QuboStreamError(reason) from None
             if self._closed:
                 transport.close()
                 link.close()

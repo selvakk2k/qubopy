@@ -674,6 +674,24 @@ async def test_cli_app_route_explains_unsupported_options(options, hint, capsys)
     camera.open_app_stream.assert_not_called()
 
 
+async def test_stream_reports_local_address_unavailable_when_port_in_use(setup):
+    """Verify pinned local_addr bind failures raise local_address_unavailable."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        used_port = occupied.getsockname()[1]
+        env = await setup()
+        stream = QuboAppStream(
+            env.client,
+            "unit",
+            "cam",
+            mobile_uuid="phone",
+            local_addr=("127.0.0.1", used_port),
+        )
+        with pytest.raises(QuboStreamError) as exc_info:
+            await stream.open()
+        assert exc_info.value.reason == "local_address_unavailable"
+
+
 async def test_cli_app_route_forwards_local_addr():
     """Verify --local-addr is parsed and passed to open_app_stream."""
     camera = cli_camera([FakeStream(b"a")])
@@ -684,3 +702,11 @@ async def test_cli_app_route_forwards_local_addr():
     camera.open_app_stream.assert_called_with(
         quality="low", mobile_uuid="phone-id", local_addr=("10.10.40.16", 49700)
     )
+
+
+async def test_cli_app_route_does_not_retry_local_address_unavailable(capsys):
+    """Verify local bind failures exit immediately without retrying."""
+    camera = cli_camera([FakeStream(error=QuboStreamError("local_address_unavailable"))])
+    code, _ = await run_cli(camera, [], pipe=True, local_addr="127.0.0.1:49700")
+    assert code == 1 and "--local-addr" in capsys.readouterr().err
+    assert camera.open_app_stream.call_count == 1

@@ -847,6 +847,9 @@ async def _app_stream_loop(
             print(f"Error: {err}", file=sys.stderr)
             return 1
         except QuboStreamError as err:
+            if err.reason == "local_address_unavailable":
+                print(f"Error: {err}", file=sys.stderr)
+                return 1
             print(f"{err} Retrying in {backoff:.0f}s...", file=sys.stderr)
         if time.monotonic() - started_at >= 60.0:
             backoff = 2.0
