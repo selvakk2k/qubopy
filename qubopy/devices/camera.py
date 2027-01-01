@@ -156,7 +156,10 @@ class QuboCamera(QuboDevice):
     stop_live_stream = stop_stream
 
     def open_app_stream(
-        self, quality: str = "high", mobile_uuid: str | None = None
+        self,
+        quality: str = "high",
+        mobile_uuid: str | None = None,
+        local_addr: tuple[str, int] = ("0.0.0.0", 0),
     ) -> QuboAppStream:
         """Return a live MPEG-TS stream over the route the Qubo app uses.
 
@@ -172,6 +175,7 @@ class QuboCamera(QuboDevice):
             device_uuid=self.device_id,
             quality=quality,
             mobile_uuid=mobile_uuid,
+            local_addr=local_addr,
         )
 
     async def get_rtsp_info(self) -> RtspStreamInfo:

@@ -803,13 +803,35 @@ async def _stream_pipe_loop(
             backoff = min(backoff * 2, 30.0)
 
 
-async def _app_stream_loop(target: QuboCamera, quality: str, mobile_uuid: str | None) -> int:
+def _parse_local_addr(value: str) -> tuple[str, int]:
+    """Parse a HOST:PORT UDP bind address for --route app."""
+    host, sep, port_str = value.rpartition(":")
+    if not sep or not host:
+        raise ValueError(f"Invalid --local-addr {value!r}; expected HOST:PORT")
+    try:
+        port = int(port_str)
+    except ValueError as err:
+        raise ValueError(f"Invalid port in --local-addr {value!r}") from err
+    if not 0 <= port < 65536:
+        raise ValueError(f"Port out of range in --local-addr {value!r}; expected 0-65535")
+    return host, port
+
+
+async def _app_stream_loop(
+    target: QuboCamera,
+    quality: str,
+    mobile_uuid: str | None,
+    local_addr: tuple[str, int] | None = None,
+) -> int:
     """Pipe the app stream to stdout as MPEG-TS, reconnecting when it ends."""
+    stream_kwargs: dict[str, Any] = {"quality": quality, "mobile_uuid": mobile_uuid}
+    if local_addr is not None:
+        stream_kwargs["local_addr"] = local_addr
     backoff = 2.0
     while True:
         started_at = time.monotonic()
         try:
-            async with target.open_app_stream(quality=quality, mobile_uuid=mobile_uuid) as stream:
+            async with target.open_app_stream(**stream_kwargs) as stream:
                 _LOGGER.info("App stream connected: %s", stream.stats)
                 async for chunk in stream:
                     try:
@@ -825,6 +847,9 @@ async def _app_stream_loop(target: QuboCamera, quality: str, mobile_uuid: str | 
             print(f"Error: {err}", file=sys.stderr)
             return 1
         except QuboStreamError as err:
+            if err.reason == "local_address_unavailable":
+                print(f"Error: {err}", file=sys.stderr)
+                return 1
             print(f"{err} Retrying in {backoff:.0f}s...", file=sys.stderr)
         if time.monotonic() - started_at >= 60.0:
             backoff = 2.0
@@ -833,6 +858,8 @@ async def _app_stream_loop(target: QuboCamera, quality: str, mobile_uuid: str | 
 
 
 async def _cmd_stream(args: argparse.Namespace) -> int:
+    raw_local_addr = getattr(args, "local_addr", None)
+    local_addr: tuple[str, int] | None = None
     if getattr(args, "route", "cloud") == "app":
         if not getattr(args, "pipe", False):
             print("Error: The app route has no URL to show. Add --pipe.", file=sys.stderr)
@@ -840,6 +867,15 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
         if getattr(args, "format", "mpegts") not in (None, "mpegts"):
             print("Error: The app route supports only --format mpegts.", file=sys.stderr)
             return 1
+        if raw_local_addr is not None:
+            try:
+                local_addr = _parse_local_addr(raw_local_addr)
+            except ValueError as err:
+                print(f"Error: {err}", file=sys.stderr)
+                return 1
+    elif raw_local_addr is not None:
+        print("Error: --local-addr is supported only with --route app.", file=sys.stderr)
+        return 1
     try:
         client = await _get_authenticated_client(args)
     except QuboError as err:
@@ -887,6 +923,7 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
                     target,
                     quality,
                     user_app_id or _find_mobile_app_id(devices, unit_id=target.unit_id),
+                    local_addr=local_addr,
                 )
 
             if not user_app_id:
@@ -1085,6 +1122,10 @@ def main() -> None:
             "Video route: 'cloud' for RTSPS, or 'app' to connect as the Qubo app does "
             "(needs --pipe and qubopy[app-stream]; default: cloud)"
         ),
+    )
+    p_stream.add_argument(
+        "--local-addr",
+        help="Pin local UDP bind HOST:PORT for --route app (e.g. 0.0.0.0:49700)",
     )
     p_stream.add_argument(
         "--pipe",

@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import io
 import json
+import socket
 import struct
 import sys
 from fractions import Fraction
@@ -481,10 +482,62 @@ async def test_missing_packages_are_named(monkeypatch):
 def test_camera_opens_its_own_stream():
     """Verify the camera method passes its IDs and options."""
     info = DeviceModelInfo(deviceUUID="cam-01", unitUUID="u-01", deviceType="ptzeCamera")
-    stream = QuboCamera(info, MagicMock(), DeviceShadow()).open_app_stream(quality="low")
-    assert (stream._unit_uuid, stream._device_uuid, stream._quality) == ("u-01", "cam-01", "low")
+    stream = QuboCamera(info, MagicMock(), DeviceShadow()).open_app_stream(
+        quality="low", local_addr=("127.0.0.1", 49700)
+    )
+    assert (stream._unit_uuid, stream._device_uuid, stream._quality, stream._local_addr) == (
+        "u-01",
+        "cam-01",
+        "low",
+        ("127.0.0.1", 49700),
+    )
+    assert QuboCamera(info, MagicMock(), DeviceShadow()).open_app_stream()._local_addr == (
+        "0.0.0.0",
+        0,
+    )
     with pytest.raises(QuboCommandError):
         QuboCamera(info, None, DeviceShadow()).open_app_stream()
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", ""])
+async def test_stream_binds_and_advertises_custom_local_addr(setup, host):
+    """Verify pinned local_addr binds cleanly and advertises a numeric IP in offerData."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind((host or "0.0.0.0", 0))
+        free_port = probe.getsockname()[1]
+
+    env = await setup()
+    env.camera.silent = True
+    stream = QuboAppStream(
+        env.client,
+        "unit",
+        "cam",
+        mobile_uuid="phone",
+        local_addr=(host, free_port),
+    )
+    task = asyncio.create_task(stream.open())
+    try:
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while not env.camera.checks:
+            if task.done():
+                await task
+                raise AssertionError("stream.open() finished before sending a check")
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError("Timed out waiting for camera check")
+            await asyncio.sleep(0.01)
+        expected_ip = "127.0.0.1"
+        assert stream._own == (expected_ip, free_port)
+        call_payload = next(
+            body for method, path, _, body in env.requests if method == "POST" and "p2pCall" in path
+        )
+        offer = json.loads(call_payload["offerData"])[0]
+        assert offer["host"] == f"{expected_ip}:{free_port}"
+        assert offer["srflx_0"] == f"{expected_ip}:{free_port}"
+    finally:
+        await stream.close()
+        if not task.done():
+            with pytest.raises(asyncio.CancelledError):
+                await task
 
 
 # Command line
@@ -604,7 +657,14 @@ async def test_cli_app_route_does_not_retry_auth_error(capsys):
 
 
 @pytest.mark.parametrize(
-    "options, hint", [({"pipe": False}, "--pipe"), ({"pipe": True, "format": "h264"}, "mpegts")]
+    "options, hint",
+    [
+        ({"pipe": False}, "--pipe"),
+        ({"pipe": True, "format": "h264"}, "mpegts"),
+        ({"pipe": True, "local_addr": "49700"}, "HOST:PORT"),
+        ({"pipe": True, "local_addr": "0.0.0.0:70000"}, "0-65535"),
+        ({"route": "cloud", "pipe": True, "local_addr": "0.0.0.0:49700"}, "--route app"),
+    ],
 )
 async def test_cli_app_route_explains_unsupported_options(options, hint, capsys):
     """Verify unsupported option combinations fail before connecting."""
@@ -612,3 +672,41 @@ async def test_cli_app_route_explains_unsupported_options(options, hint, capsys)
     code, _ = await run_cli(camera, [], **options)
     assert code == 1 and hint in capsys.readouterr().err
     camera.open_app_stream.assert_not_called()
+
+
+async def test_stream_reports_local_address_unavailable_when_port_in_use(setup):
+    """Verify pinned local_addr bind failures raise local_address_unavailable."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as occupied:
+        occupied.bind(("127.0.0.1", 0))
+        used_port = occupied.getsockname()[1]
+        env = await setup()
+        stream = QuboAppStream(
+            env.client,
+            "unit",
+            "cam",
+            mobile_uuid="phone",
+            local_addr=("127.0.0.1", used_port),
+        )
+        with pytest.raises(QuboStreamError) as exc_info:
+            await stream.open()
+        assert exc_info.value.reason == "local_address_unavailable"
+
+
+async def test_cli_app_route_forwards_local_addr():
+    """Verify --local-addr is parsed and passed to open_app_stream."""
+    camera = cli_camera([FakeStream(b"a")])
+    code, written = await run_cli(
+        camera, [BrokenPipeError()], pipe=True, local_addr="10.10.40.16:49700"
+    )
+    assert code == 0 and written == [b"a"]
+    camera.open_app_stream.assert_called_with(
+        quality="low", mobile_uuid="phone-id", local_addr=("10.10.40.16", 49700)
+    )
+
+
+async def test_cli_app_route_does_not_retry_local_address_unavailable(capsys):
+    """Verify local bind failures exit immediately without retrying."""
+    camera = cli_camera([FakeStream(error=QuboStreamError("local_address_unavailable"))])
+    code, _ = await run_cli(camera, [], pipe=True, local_addr="127.0.0.1:49700")
+    assert code == 1 and "--local-addr" in capsys.readouterr().err
+    assert camera.open_app_stream.call_count == 1

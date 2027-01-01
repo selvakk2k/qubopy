@@ -27,6 +27,10 @@ class QuboStreamError(QuboError):
     _MESSAGES = {
         "call_cancelled": "The camera ended the call.",
         "invalid_session": "Qubo returned an unusable streaming session.",
+        "local_address_unavailable": (
+            "Could not bind the configured local UDP address/port. "
+            "Free the port or choose another --local-addr."
+        ),
         "messages_unavailable": "Could not connect to Qubo's message broker.",
         "network_unavailable": "This computer has no usable network connection.",
         "no_connection": "The camera did not answer.",

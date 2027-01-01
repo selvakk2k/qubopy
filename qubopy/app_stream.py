@@ -726,6 +726,7 @@ class QuboAppStream:
         device_uuid: str,
         quality: str = "high",
         mobile_uuid: str | None = None,
+        local_addr: Address = ("0.0.0.0", 0),
     ) -> None:
         """Prepare a session; nothing is sent until it is opened.
 
@@ -736,11 +737,14 @@ class QuboAppStream:
             quality: ``"high"`` or ``"low"``.
             mobile_uuid: Registered mobile app ID to announce to the camera.
                 Defaults to this login's device ID.
+            local_addr: Local ``(host, port)`` UDP bind address. Defaults to
+                ``("0.0.0.0", 0)`` (ephemeral port on all interfaces).
         """
         self._client = client
         self._unit_uuid, self._device_uuid = unit_uuid, device_uuid
         self._quality = quality
         self._mobile_uuid = mobile_uuid or client.auth.device_id
+        self._local_addr = local_addr
         # A viewer ID of our own. Using the phone's could replace its live view.
         self._viewer_id = f"{client.auth.device_id}_{device_uuid}"
         self._listener: _CallListener | None = None
@@ -835,9 +839,20 @@ class QuboAppStream:
             if self._closed:
                 raise asyncio.CancelledError
             relay: Address = (str(found[0][4][0]), int(found[0][4][1]))
-            transport, _ = await loop.create_datagram_endpoint(
-                lambda: link, local_addr=("0.0.0.0", 0)
-            )
+            bind_addr = (self._local_addr[0] or "0.0.0.0", self._local_addr[1])
+            try:
+                transport, _ = await loop.create_datagram_endpoint(
+                    lambda: link,
+                    local_addr=bind_addr,
+                    family=socket.AF_INET,
+                )
+            except OSError:
+                reason = (
+                    "local_address_unavailable"
+                    if bind_addr != ("0.0.0.0", 0)
+                    else "network_unavailable"
+                )
+                raise QuboStreamError(reason) from None
             if self._closed:
                 transport.close()
                 link.close()
@@ -847,7 +862,9 @@ class QuboAppStream:
                 transport.get_extra_info("socket").setsockopt(
                     socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024
                 )
-            self._own = (_local_address_towards(relay), link.port)
+            bound_ip = str(transport.get_extra_info("sockname")[0])
+            host_ip = bound_ip if bound_ip != "0.0.0.0" else _local_address_towards(relay)
+            self._own = (host_ip, link.port)
         except OSError:
             raise QuboStreamError("network_unavailable") from None
         link.relay = relay
