@@ -445,6 +445,24 @@ async def _cmd_verify_otp(args: argparse.Namespace) -> int:
         await auth.close()
 
 
+def _persist_refreshed_session(cached: dict[str, Any], tokens: TokenPayload) -> None:
+    """Atomically persist refreshed session tokens without writing to stdout."""
+    updated = dict(cached)
+    updated["accessToken"] = tokens.access_token
+    if tokens.refresh_token:
+        updated["refreshToken"] = tokens.refresh_token
+    if tokens.user_uuid:
+        updated["uuid"] = tokens.user_uuid
+    if updated == cached:
+        return
+    try:
+        _secure_write_text(TOKEN_FILE, json.dumps(updated, indent=2))
+        cached.clear()
+        cached.update(updated)
+    except OSError as err:
+        _LOGGER.warning("Could not persist refreshed session to %s: %s", TOKEN_FILE, err)
+
+
 async def _get_authenticated_client(args: argparse.Namespace) -> QuboClient:
     auth = QuboAuth()
     token = getattr(args, "token", None)
@@ -461,6 +479,14 @@ async def _get_authenticated_client(args: argparse.Namespace) -> QuboClient:
             refresh_token=cached.get("refreshToken"),
             user_uuid=cached.get("uuid", ""),
         )
+        original_refresh = auth.refresh_session
+
+        async def _refresh_and_persist(failed_token: str | None = None) -> TokenPayload:
+            tokens = await original_refresh(failed_token=failed_token)
+            _persist_refreshed_session(cached, tokens)
+            return tokens
+
+        auth.refresh_session = _refresh_and_persist  # type: ignore[method-assign]
 
     return QuboClient(auth)
 

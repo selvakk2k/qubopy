@@ -769,5 +769,63 @@ async def test_stream_pipe_loop_retries_timeout_and_sets_rtsp_timeout():
     assert "15000000" in cmd_args
 
 
+@pytest.mark.asyncio
+async def test_get_authenticated_client_persists_refreshed_tokens(tmp_path, capsys):
+    """Verify refreshed tokens are atomically saved back to the session file silently."""
+    import json
+
+    from qubopy.cli import _get_authenticated_client
+    from qubopy.models import TokenPayload
+
+    session_file = tmp_path / ".qubopy_session.json"
+    session_file.write_text(
+        json.dumps(
+            {
+                "accessToken": "old-access",
+                "refreshToken": "old-refresh",
+                "uuid": "user-1",
+                "email": "user@example.com",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rotated = TokenPayload(
+        accessToken="new-access", refreshToken="new-refresh", uuid="user-1"
+    )
+    args = argparse.Namespace(token=None, user_uuid=None)
+
+    with (
+        patch("qubopy.cli.TOKEN_FILE", session_file),
+        patch("qubopy.auth.QuboAuth.refresh_session", AsyncMock(return_value=rotated)),
+    ):
+        client = await _get_authenticated_client(args)
+        await client.auth.refresh_session()
+
+    saved = json.loads(session_file.read_text(encoding="utf-8"))
+    assert saved == {
+        "accessToken": "new-access",
+        "refreshToken": "new-refresh",
+        "uuid": "user-1",
+        "email": "user@example.com",
+    }
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.asyncio
+async def test_get_authenticated_client_token_override_does_not_write_session_file(tmp_path):
+    """Verify explicit --token/--user-uuid does not touch the session file."""
+    from qubopy.cli import _get_authenticated_client
+
+    session_file = tmp_path / ".qubopy_session.json"
+    args = argparse.Namespace(token="override-token", user_uuid="user-1")
+
+    with patch("qubopy.cli.TOKEN_FILE", session_file):
+        client = await _get_authenticated_client(args)
+
+    assert client.auth.tokens is not None
+    assert client.auth.tokens.access_token == "override-token"
+    assert not session_file.exists()
+
+
 
 
