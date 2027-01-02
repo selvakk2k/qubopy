@@ -775,8 +775,8 @@ def test_run_with_signal_cleanup_runs_finally_on_sigterm():
     import subprocess
     import sys
 
-    if not hasattr(signal, "SIGTERM"):
-        pytest.skip("SIGTERM unavailable on this platform")
+    if sys.platform == "win32" or not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM cancellation is not supported on this platform")
 
     script = (
         "import asyncio, os, signal\n"
