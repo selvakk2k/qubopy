@@ -12,6 +12,8 @@ import os
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -59,9 +61,32 @@ def _secure_write_text(path: Path, text: str) -> None:
         raise
 
 
+@contextmanager
+def _session_file_lock() -> Iterator[None]:
+    """Serialize session file updates on POSIX platforms."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    lock_path = TOKEN_FILE.with_name(f"{TOKEN_FILE.name}.lock")
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        yield
+        return
+    with os.fdopen(fd, "a+") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def _save_session(tokens: dict[str, Any]) -> None:
     try:
-        _secure_write_text(TOKEN_FILE, json.dumps(tokens, indent=2))
+        with _session_file_lock():
+            _secure_write_text(TOKEN_FILE, json.dumps(tokens, indent=2))
         print(f"Session saved to {TOKEN_FILE}")
     except Exception as err:
         print(f"Warning: Could not save session file: {err}", file=sys.stderr)
@@ -456,9 +481,15 @@ def _persist_refreshed_session(cached: dict[str, Any], tokens: TokenPayload) -> 
     if updated == cached:
         return
     try:
-        _secure_write_text(TOKEN_FILE, json.dumps(updated, indent=2))
-        cached.clear()
-        cached.update(updated)
+        with _session_file_lock():
+            if _load_session() != cached:
+                _LOGGER.debug(
+                    "Session file %s changed during refresh; leaving it untouched", TOKEN_FILE
+                )
+                return
+            _secure_write_text(TOKEN_FILE, json.dumps(updated, indent=2))
+            cached.clear()
+            cached.update(updated)
     except OSError as err:
         _LOGGER.warning("Could not persist refreshed session to %s: %s", TOKEN_FILE, err)
 
