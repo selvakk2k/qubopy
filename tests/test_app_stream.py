@@ -664,6 +664,9 @@ async def test_cli_app_route_does_not_retry_auth_error(capsys):
         ({"pipe": True, "local_addr": "49700"}, "HOST:PORT"),
         ({"pipe": True, "local_addr": "0.0.0.0:70000"}, "0-65535"),
         ({"route": "cloud", "pipe": True, "local_addr": "0.0.0.0:49700"}, "--route app"),
+        ({"pipe": True, "unit_id": "u-01"}, "--device-id"),
+        ({"pipe": True, "unit_id": "   ", "device_id": "cam-01"}, "--unit-id"),
+        ({"route": "cloud", "pipe": True, "unit_id": "u-01", "device_id": "cam-01"}, "--route app"),
     ],
 )
 async def test_cli_app_route_explains_unsupported_options(options, hint, capsys):
@@ -710,3 +713,40 @@ async def test_cli_app_route_does_not_retry_local_address_unavailable(capsys):
     code, _ = await run_cli(camera, [], pipe=True, local_addr="127.0.0.1:49700")
     assert code == 1 and "--local-addr" in capsys.readouterr().err
     assert camera.open_app_stream.call_count == 1
+
+
+async def test_cli_app_route_skips_discovery_with_unit_id():
+    """Verify --unit-id with --device-id opens QuboAppStream without calling get_all_devices."""
+    from qubopy.cli import _cmd_stream
+
+    client = AsyncMock()
+    client.get_all_devices = AsyncMock()
+    fake = FakeStream(b"ts")
+    with (
+        patch("qubopy.cli._get_authenticated_client", AsyncMock(return_value=client)),
+        patch("qubopy.devices.camera.QuboAppStream", return_value=fake) as stream_cls,
+        patch("qubopy.cli._write_stdout_bytes", side_effect=[BrokenPipeError()]) as write,
+    ):
+        args = argparse.Namespace(
+            device_id=" cam-01 ",
+            unit_id=" u-01 ",
+            quality="high",
+            user_app_id="phone-id",
+            route="app",
+            pipe=True,
+            local_addr="10.10.40.16:49700",
+        )
+        code = await _cmd_stream(args)
+
+    assert code == 0
+    assert fake.closed
+    assert write.call_args_list[0].args[0] == b"ts"
+    client.get_all_devices.assert_not_awaited()
+    stream_cls.assert_called_once_with(
+        client,
+        unit_uuid="u-01",
+        device_uuid="cam-01",
+        quality="high",
+        mobile_uuid="phone-id",
+        local_addr=("10.10.40.16", 49700),
+    )

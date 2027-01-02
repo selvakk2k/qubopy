@@ -30,7 +30,7 @@ from qubopy.exceptions import (
     QuboError,
     QuboStreamError,
 )
-from qubopy.models import TokenPayload
+from qubopy.models import DeviceModelInfo, TokenPayload
 
 TOKEN_FILE = Path.home() / ".qubopy_session.json"
 _LOGGER = logging.getLogger(__name__)
@@ -859,7 +859,10 @@ async def _app_stream_loop(
 
 async def _cmd_stream(args: argparse.Namespace) -> int:
     raw_local_addr = getattr(args, "local_addr", None)
+    raw_unit_id = getattr(args, "unit_id", None)
+    device_id: str | None = getattr(args, "device_id", None)
     local_addr: tuple[str, int] | None = None
+    unit_id: str | None = None
     if getattr(args, "route", "cloud") == "app":
         if not getattr(args, "pipe", False):
             print("Error: The app route has no URL to show. Add --pipe.", file=sys.stderr)
@@ -873,21 +876,56 @@ async def _cmd_stream(args: argparse.Namespace) -> int:
             except ValueError as err:
                 print(f"Error: {err}", file=sys.stderr)
                 return 1
-    elif raw_local_addr is not None:
-        print("Error: --local-addr is supported only with --route app.", file=sys.stderr)
-        return 1
+        if raw_unit_id is not None:
+            unit_id = str(raw_unit_id).strip()
+            if not unit_id:
+                print("Error: --unit-id must not be empty.", file=sys.stderr)
+                return 1
+            device_id = str(device_id or "").strip()
+            if not device_id:
+                print("Error: --unit-id requires --device-id.", file=sys.stderr)
+                return 1
+    else:
+        if raw_local_addr is not None:
+            print("Error: --local-addr is supported only with --route app.", file=sys.stderr)
+            return 1
+        if raw_unit_id is not None:
+            print("Error: --unit-id is supported only with --route app.", file=sys.stderr)
+            return 1
     try:
         client = await _get_authenticated_client(args)
     except QuboError as err:
         _handle_cli_error(err)
         return 1
 
-    device_id = getattr(args, "device_id", None)
     quality = getattr(args, "quality", "high") or "high"
     user_app_id = getattr(args, "user_app_id", None)
     app_route = getattr(args, "route", "cloud") == "app"
     try:
         async with client:
+            if app_route and unit_id and device_id:
+                camera = QuboCamera(
+                    DeviceModelInfo(
+                        uuid=device_id,
+                        device_id=device_id,
+                        unit_uuid=unit_id,
+                        device_type="camera",
+                        name=device_id,
+                    ),
+                    client,
+                )
+                print(
+                    f"Connecting to {camera.device_id} (unit {camera.unit_id}) "
+                    "over the app route...",
+                    file=sys.stderr,
+                )
+                return await _app_stream_loop(
+                    camera,
+                    quality,
+                    user_app_id,
+                    local_addr=local_addr,
+                )
+
             devices: list[QuboDevice] = []
             for _ in range(5 if app_route else 0):
                 try:
@@ -1109,6 +1147,13 @@ def main() -> None:
     )
     p_stream.add_argument(
         "--device-id", help="Camera device UUID (optional if only 1 camera in account)"
+    )
+    p_stream.add_argument(
+        "--unit-id",
+        help=(
+            "Home unit UUID for --route app (with --device-id, skips device discovery "
+            "so streaming works even when the discovery API returns errors)"
+        ),
     )
     p_stream.add_argument(
         "--quality", default="high", choices=["high", "low"], help="Stream resolution/quality"
