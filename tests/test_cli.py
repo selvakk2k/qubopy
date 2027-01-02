@@ -769,5 +769,100 @@ async def test_stream_pipe_loop_retries_timeout_and_sets_rtsp_timeout():
     assert "15000000" in cmd_args
 
 
+@pytest.mark.asyncio
+async def test_get_authenticated_client_persists_refreshed_tokens(tmp_path, capsys):
+    """Verify refreshed tokens are atomically saved back to the session file silently."""
+    import json
+
+    from qubopy.cli import _get_authenticated_client
+    from qubopy.models import TokenPayload
+
+    session_file = tmp_path / ".qubopy_session.json"
+    session_file.write_text(
+        json.dumps(
+            {
+                "accessToken": "old-access",
+                "refreshToken": "old-refresh",
+                "uuid": "user-1",
+                "email": "user@example.com",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rotated = TokenPayload(
+        accessToken="new-access", refreshToken="new-refresh", uuid="user-1"
+    )
+    args = argparse.Namespace(token=None, user_uuid=None)
+
+    with (
+        patch("qubopy.cli.TOKEN_FILE", session_file),
+        patch("qubopy.auth.QuboAuth.refresh_session", AsyncMock(return_value=rotated)),
+    ):
+        client = await _get_authenticated_client(args)
+        await client.auth.refresh_session()
+
+    saved = json.loads(session_file.read_text(encoding="utf-8"))
+    assert saved == {
+        "accessToken": "new-access",
+        "refreshToken": "new-refresh",
+        "uuid": "user-1",
+        "email": "user@example.com",
+    }
+    assert capsys.readouterr().out == ""
+
+
+@pytest.mark.asyncio
+async def test_get_authenticated_client_token_override_does_not_write_session_file(tmp_path):
+    """Verify explicit --token/--user-uuid does not touch the session file."""
+    from qubopy.cli import _get_authenticated_client
+
+    session_file = tmp_path / ".qubopy_session.json"
+    args = argparse.Namespace(token="override-token", user_uuid="user-1")
+
+    with patch("qubopy.cli.TOKEN_FILE", session_file):
+        client = await _get_authenticated_client(args)
+
+    assert client.auth.tokens is not None
+    assert client.auth.tokens.access_token == "override-token"
+    assert not session_file.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replacement", [{"accessToken": "acct-b", "uuid": "user-b"}, None])
+async def test_get_authenticated_client_skips_write_if_session_changed(tmp_path, replacement):
+    """Verify a refresh does not overwrite a newer login or recreate a removed session."""
+    import json
+
+    from qubopy.cli import _get_authenticated_client
+    from qubopy.models import TokenPayload
+
+    session_file = tmp_path / ".qubopy_session.json"
+    session_file.write_text(
+        json.dumps({"accessToken": "acct-a", "refreshToken": "ref-a", "uuid": "user-a"}),
+        encoding="utf-8",
+    )
+    rotated = TokenPayload(accessToken="acct-a-new", refreshToken="ref-a-new", uuid="user-a")
+
+    async def _refresh_with_concurrent_change(self, failed_token=None):
+        if replacement is None:
+            session_file.unlink()
+        else:
+            session_file.write_text(json.dumps(replacement), encoding="utf-8")
+        return rotated
+
+    args = argparse.Namespace(token=None, user_uuid=None)
+    with (
+        patch("qubopy.cli.TOKEN_FILE", session_file),
+        patch("qubopy.auth.QuboAuth.refresh_session", _refresh_with_concurrent_change),
+    ):
+        client = await _get_authenticated_client(args)
+        await client.auth.refresh_session()
+
+    if replacement is None:
+        assert not session_file.exists()
+    else:
+        assert json.loads(session_file.read_text(encoding="utf-8")) == replacement
+
+
 
 

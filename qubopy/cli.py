@@ -12,6 +12,8 @@ import os
 import sys
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -59,9 +61,32 @@ def _secure_write_text(path: Path, text: str) -> None:
         raise
 
 
+@contextmanager
+def _session_file_lock() -> Iterator[None]:
+    """Serialize session file updates on POSIX platforms."""
+    try:
+        import fcntl
+    except ImportError:
+        yield
+        return
+    lock_path = TOKEN_FILE.with_name(f"{TOKEN_FILE.name}.lock")
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError:
+        yield
+        return
+    with os.fdopen(fd, "a+") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def _save_session(tokens: dict[str, Any]) -> None:
     try:
-        _secure_write_text(TOKEN_FILE, json.dumps(tokens, indent=2))
+        with _session_file_lock():
+            _secure_write_text(TOKEN_FILE, json.dumps(tokens, indent=2))
         print(f"Session saved to {TOKEN_FILE}")
     except Exception as err:
         print(f"Warning: Could not save session file: {err}", file=sys.stderr)
@@ -445,6 +470,30 @@ async def _cmd_verify_otp(args: argparse.Namespace) -> int:
         await auth.close()
 
 
+def _persist_refreshed_session(cached: dict[str, Any], tokens: TokenPayload) -> None:
+    """Atomically persist refreshed session tokens without writing to stdout."""
+    updated = dict(cached)
+    updated["accessToken"] = tokens.access_token
+    if tokens.refresh_token:
+        updated["refreshToken"] = tokens.refresh_token
+    if tokens.user_uuid:
+        updated["uuid"] = tokens.user_uuid
+    if updated == cached:
+        return
+    try:
+        with _session_file_lock():
+            if _load_session() != cached:
+                _LOGGER.debug(
+                    "Session file %s changed during refresh; leaving it untouched", TOKEN_FILE
+                )
+                return
+            _secure_write_text(TOKEN_FILE, json.dumps(updated, indent=2))
+            cached.clear()
+            cached.update(updated)
+    except OSError as err:
+        _LOGGER.warning("Could not persist refreshed session to %s: %s", TOKEN_FILE, err)
+
+
 async def _get_authenticated_client(args: argparse.Namespace) -> QuboClient:
     auth = QuboAuth()
     token = getattr(args, "token", None)
@@ -461,6 +510,14 @@ async def _get_authenticated_client(args: argparse.Namespace) -> QuboClient:
             refresh_token=cached.get("refreshToken"),
             user_uuid=cached.get("uuid", ""),
         )
+        original_refresh = auth.refresh_session
+
+        async def _refresh_and_persist(failed_token: str | None = None) -> TokenPayload:
+            tokens = await original_refresh(failed_token=failed_token)
+            _persist_refreshed_session(cached, tokens)
+            return tokens
+
+        auth.refresh_session = _refresh_and_persist  # type: ignore[method-assign]
 
     return QuboClient(auth)
 
